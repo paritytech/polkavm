@@ -651,6 +651,11 @@ where
             self.instructions_in_flight
         );
 
+        let is_waiting: i8x32 = self.rob_state.simd_eq(state_waiting);
+        let was_executing: i8x32 = self.rob_state.simd_eq(state_executing);
+        let is_decoding: i8x32 = self.rob_state.simd_eq(state_decoding);
+        let reorder_buffer_head = self.reorder_buffer_head;
+
         // Retire unneeded instructions.
         let leading_count_to_retire = {
             let is_waiting_for_retirement: i8x32 = self.rob_state.simd_eq(state_executed);
@@ -703,71 +708,81 @@ where
             leading_count_to_retire
         };
 
-        {
+        let started_mask = {
             const RESOURCES_UNDERFLOW_MASK_I16: i16 = RESOURCES_UNDERFLOW_MASK as u16 as i16;
             let has_no_dependencies: i8x32 = self.rob_dependencies.simd_eq(i32x32::zero()).clamp_to_i8_range();
 
-            let mut is_waiting_to_start: i8x32 = self.rob_state.simd_eq(state_waiting) & has_no_dependencies;
+            let is_waiting_to_start: i8x32 = is_waiting & has_no_dependencies;
             let mut started_mask = i8x32::zero();
 
-            for _ in 0..5 {
+            if is_waiting_to_start.most_significant_bits() != 0 {
                 #[cfg(all(test, feature = "logging"))]
-                if is_waiting_to_start.most_significant_bits() != 0 {
-                    log::debug!(
-                        "tick_cycle_avx2[{}]: is_waiting_to_start={:?}",
-                        self.cycles,
-                        DebugMask(is_waiting_to_start.to_array())
-                    );
-                }
+                log::debug!(
+                    "tick_cycle_avx2[{}]: is_waiting_to_start={:?}",
+                    self.cycles,
+                    DebugMask(is_waiting_to_start.to_array())
+                );
                 debug_assert_eq!(self.resources_available & RESOURCES_UNDERFLOW_MASK, RESOURCES_UNDERFLOW_MASK);
 
                 let new_resources: i16x32 = i16x32::splat(self.resources_available as i16) - self.rob_required_resources;
                 let have_enough_resources: i8x32 = (new_resources.and(i16x32::splat(RESOURCES_UNDERFLOW_MASK_I16)))
                     .simd_eq(i16x32::splat(RESOURCES_UNDERFLOW_MASK_I16))
                     .clamp_to_i8_range();
-                let have_enough_resources = have_enough_resources.and(is_waiting_to_start);
-                let mask = have_enough_resources
-                    .most_significant_bits()
-                    .rotate_right(self.reorder_buffer_head.to_u32());
-                let position = mask.trailing_zeros();
-                if position >= 32 {
-                    break;
+                let mut mask = cast(have_enough_resources.and(is_waiting_to_start).most_significant_bits())
+                    .bitwise_as_u32()
+                    .rotate_right(reorder_buffer_head.to_u32());
+                let mut started_count = 0;
+                while mask != 0 {
+                    let position = RobIndex::new(mask.trailing_zeros() + reorder_buffer_head.to_u32());
+                    let resources_consumed = self.rob_required_resources.as_slice()[position.to_usize()];
+                    let resources_available = self.resources_available.wrapping_sub(resources_consumed as u32);
+                    if resources_available & RESOURCES_UNDERFLOW_MASK == RESOURCES_UNDERFLOW_MASK {
+                        #[cfg(all(test, feature = "logging"))]
+                        log::debug!(
+                            "tick_cycle_avx2[{}]: starting: instruction={}, slot={}",
+                            self.cycles,
+                            self.rob_instruction[position.to_usize()],
+                            position.to_usize(),
+                        );
+
+                        self.resources_available = resources_available;
+                        started_mask = started_mask | SLOT_MASKS[position.to_usize()];
+                        started_count += 1;
+                        if started_count == 5 {
+                            break;
+                        }
+                    }
+                    mask &= mask - 1;
                 }
-                let position = RobIndex::new(position + self.reorder_buffer_head.to_u32());
-                #[cfg(all(test, feature = "logging"))]
-                log::debug!(
-                    "tick_cycle_avx2[{}]: starting: instruction={}, slot={}",
-                    self.cycles,
-                    self.rob_instruction[position.to_usize()],
-                    position.to_usize(),
-                );
-
-                let resources_consumed = self.rob_required_resources.as_slice()[position.to_usize()];
-                self.resources_available -= resources_consumed as u32;
-
-                let slot_mask = SLOT_MASKS[position.to_usize()];
-                started_mask = started_mask | slot_mask;
-                is_waiting_to_start = is_waiting_to_start.and_not(slot_mask);
             }
 
             self.rob_state += i8x32::splat(1) & started_mask;
             if T::SHOULD_CALL_ON_EVENT {
                 self.emit_events_avx2(self.rob_state.simd_eq(state_waiting), EventKind::WaitingForDependencies);
             }
-        }
+
+            started_mask
+        };
 
         // Progress execution. (executing -> executing, executing -> executed)
         let mut cycle_count = 1;
         {
-            let is_executing: i8x32 = self.rob_state.simd_eq(state_executing);
+            let is_executing: i8x32 = was_executing | started_mask;
             if !HAS_DECODED_PENDING && self.tracer.should_enable_fast_forward() && (IS_FINISHED || leading_count_to_retire == 0) {
-                let max_cycles = (self.rob_cycles_remaining | (is_executing ^ i8x32::negative_one())).horizontal_min_unsigned();
-                let max_cycles = cast(max_cycles).bitwise_as_i8();
+                let is_finishing_soon: i8x32 = self
+                    .rob_cycles_remaining
+                    .saturating_sub_unsigned(i8x32::splat(1))
+                    .simd_eq(i8x32::zero())
+                    & is_executing;
+                if is_finishing_soon.most_significant_bits() == 0 {
+                    let max_cycles = (self.rob_cycles_remaining | (is_executing ^ i8x32::negative_one())).horizontal_min_unsigned();
+                    let max_cycles = cast(max_cycles).bitwise_as_i8();
 
-                #[cfg(all(test, feature = "logging"))]
-                log::debug!("tick_cycle_avx2[{}]: max_cycles={}", self.cycles, max_cycles);
-                if max_cycles > 0 {
-                    cycle_count = max_cycles;
+                    #[cfg(all(test, feature = "logging"))]
+                    log::debug!("tick_cycle_avx2[{}]: max_cycles={}", self.cycles, max_cycles);
+                    if max_cycles > 0 {
+                        cycle_count = max_cycles;
+                    }
                 }
             }
 
@@ -775,7 +790,8 @@ where
 
             // Check which instructions just finished execution.
             let is_execution_finished: i8x32 = self.rob_cycles_remaining.simd_eq(i8x32::zero()) & is_executing;
-            if !is_execution_finished.is_equal(i8x32::zero()) {
+            let is_execution_finished_mask = is_execution_finished.most_significant_bits();
+            if is_execution_finished_mask != 0 {
                 #[cfg(all(test, feature = "logging"))]
                 log::debug!(
                     "tick_cycle_avx2[{}]: is_execution_finished={:?}",
@@ -785,20 +801,26 @@ where
 
                 // Mark every instruction which depended on instructions which just finished execution
                 // as not depending on them anymore.
-                self.rob_dependencies = self
-                    .rob_dependencies
-                    .and_not(i32x32::splat(is_execution_finished.most_significant_bits()));
+                self.rob_dependencies = self.rob_dependencies.and_not(i32x32::splat(is_execution_finished_mask));
+
+                let mut retired_register_writes: i16 = 0;
+                let mut resources_released: u16 = 0;
+                let mut remaining = cast(is_execution_finished_mask).bitwise_as_u32();
+                while remaining != 0 {
+                    let slot = cast(remaining.trailing_zeros()).to_usize();
+                    retired_register_writes |= self.registers_written_by_rob_entry.as_slice()[slot];
+                    resources_released =
+                        resources_released.wrapping_add(cast(self.rob_required_resources.as_slice()[slot]).bitwise_as_u16());
+                    remaining &= remaining - 1;
+                }
 
                 let is_execution_finished_wide = is_execution_finished.to_i16x32_sext();
 
                 // Release the registers.
-                let retired_register_writes: i16 = (self.registers_written_by_rob_entry & is_execution_finished_wide).bitwise_reduce();
                 self.registers_written_by_rob_entry = self.registers_written_by_rob_entry.and_not(is_execution_finished_wide);
                 self.rob_entry_by_register = self.rob_entry_by_register.or(i8x16::from_i1x16_sext(retired_register_writes));
 
                 // Release any resources used.
-                let resources_released =
-                    cast((self.rob_required_resources & is_execution_finished_wide).wrapping_reduce()).bitwise_as_u16();
                 self.resources_available += u32::from(resources_released);
                 self.rob_required_resources = self.rob_required_resources.and_not(is_execution_finished_wide);
             }
@@ -815,7 +837,6 @@ where
 
         // Progress: decoding -> waiting
         if HAS_DECODED_PENDING {
-            let is_decoding = self.rob_state.simd_eq(state_decoding);
             self.rob_state += i8x32::splat(1) & is_decoding;
             self.decode_slots_remaining_this_cycle = MAX_DECODE_PER_CYCLE;
         } else {
@@ -910,7 +931,7 @@ where
         );
 
         debug_assert!(cost.latency >= 0);
-        unsafe_avx2! { self.dispatch_generic_avx2(dst, src1, src2, src3, cost) }
+        unsafe_avx2! { self.dispatch_generic_avx2(dst, src1, src2, src3, cost.decode_slots, cost.resources(), cost.latency) }
     }
 
     #[cfg_attr(all(feature = "simd", target_arch = "x86_64"), target_feature(enable = "avx2"))]
@@ -921,24 +942,22 @@ where
         src1: Option<RawReg>,
         src2: Option<RawReg>,
         src3: Option<RawReg>,
-        cost: InstCost,
+        decode_slots: u32,
+        resources: u32,
+        latency: i8,
     ) {
-        self.tick_cycle_if_cannot_decode(cost.decode_slots);
+        self.tick_cycle_if_cannot_decode(decode_slots);
         match (dst, src1, src2, src3) {
-            (Some(dst), Some(src1), Some(src2), Some(src3)) => {
-                self.dispatch_generic_avx2_impl(dst, src1, src2, src3, cost.resources(), cost.latency)
-            }
-            (Some(dst), Some(src1), Some(src2), None) => {
-                self.dispatch_generic_avx2_impl(dst, src1, src2, (), cost.resources(), cost.latency)
-            }
-            (Some(dst), Some(src1), None, None) => self.dispatch_generic_avx2_impl(dst, src1, (), (), cost.resources(), cost.latency),
-            (Some(dst), None, None, None) => self.dispatch_generic_avx2_impl(dst, (), (), (), cost.resources(), cost.latency),
-            (None, None, None, None) => self.dispatch_generic_avx2_impl((), (), (), (), cost.resources(), cost.latency),
-            (None, Some(src1), None, None) => self.dispatch_generic_avx2_impl((), src1, (), (), cost.resources(), cost.latency),
-            (None, Some(src1), Some(src2), None) => self.dispatch_generic_avx2_impl((), src1, src2, (), cost.resources(), cost.latency),
+            (Some(dst), Some(src1), Some(src2), Some(src3)) => self.dispatch_generic_avx2_impl(dst, src1, src2, src3, resources, latency),
+            (Some(dst), Some(src1), Some(src2), None) => self.dispatch_generic_avx2_impl(dst, src1, src2, (), resources, latency),
+            (Some(dst), Some(src1), None, None) => self.dispatch_generic_avx2_impl(dst, src1, (), (), resources, latency),
+            (Some(dst), None, None, None) => self.dispatch_generic_avx2_impl(dst, (), (), (), resources, latency),
+            (None, None, None, None) => self.dispatch_generic_avx2_impl((), (), (), (), resources, latency),
+            (None, Some(src1), None, None) => self.dispatch_generic_avx2_impl((), src1, (), (), resources, latency),
+            (None, Some(src1), Some(src2), None) => self.dispatch_generic_avx2_impl((), src1, src2, (), resources, latency),
             _ => unreachable!(),
         }
-        self.decode_slots_remaining_this_cycle -= cost.decode_slots;
+        self.decode_slots_remaining_this_cycle -= decode_slots;
     }
 
     #[allow(clippy::assign_op_pattern)]
@@ -3321,5 +3340,73 @@ mod tests {
                 ............................................DeeeeeeeeeeeeeeeE---R  jump 107
             ",
         )
+    }
+
+    #[test]
+    fn block_costs_of_random_programs() {
+        use crate::program::{asm, Reg};
+        use crate::utils::GasVisitorT;
+
+        let mut random_state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |bound: u64| -> u64 {
+            random_state ^= random_state << 13;
+            random_state ^= random_state >> 7;
+            random_state ^= random_state << 17;
+            random_state % bound
+        };
+
+        let mut results = Vec::new();
+        for (cache_model, force_branch_is_cheap) in [
+            (CacheModel::L1Hit, None),
+            (CacheModel::L2Hit, Some(false)),
+            (CacheModel::L3Hit, Some(true)),
+        ] {
+            let mut simulator = super::Simulator::<()>::new(&[], InstructionSetKind::Latest64, cache_model, ());
+            simulator.set_force_branch_is_cheap(force_branch_is_cheap);
+            let mut total_cost = 0_u64;
+            let mut checksum = 0_u64;
+            for _ in 0..2000 {
+                let instruction_count = 1 + random(100);
+                let mut block = Vec::new();
+                for _ in 0..instruction_count {
+                    let [first, second, third] =
+                        [random(13), random(13), random(13)].map(|index| Reg::ALL[usize::try_from(index).unwrap()]);
+                    block.push(match random(12) {
+                        0 => asm::add_64(first, second, third),
+                        1 => asm::mul_64(first, second, third),
+                        2 => asm::div_unsigned_64(first, second, third),
+                        3 => asm::load_indirect_u64(first, second, 8),
+                        4 => asm::store_indirect_u64(first, second, 8),
+                        5 => asm::move_reg(first, second),
+                        6 => asm::load_imm(first, 1),
+                        7 => asm::and_imm(first, second, 3),
+                        8 => asm::count_trailing_zero_bits_64(first, second),
+                        9 => asm::set_less_than_unsigned(first, second, third),
+                        10 => asm::cmov_if_zero(first, second, third),
+                        _ => asm::shift_logical_left_64(first, second, third),
+                    });
+                }
+                block.push(asm::branch_eq(Reg::A0, Reg::A1, 0));
+
+                for (offset, instruction) in (0..).zip(&block) {
+                    instruction.visit_parsing(offset * 4, 4, &mut simulator);
+                }
+
+                let cost = simulator.take_block_cost().unwrap();
+                total_cost += u64::from(cost);
+                checksum = checksum.rotate_left(7) ^ u64::from(cost);
+            }
+
+            results.push((total_cost, checksum));
+        }
+
+        assert_eq!(
+            results,
+            [
+                (533170, 2815907076859119023),
+                (557658, 3247028220776278793),
+                (551175, 11166311848753216793)
+            ]
+        );
     }
 }
