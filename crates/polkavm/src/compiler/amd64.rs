@@ -13,12 +13,9 @@ use polkavm_common::program::{ProgramCounter, RawReg, Reg};
 use polkavm_common::utils::GasVisitorT;
 use polkavm_common::zygote::{VmCtx, VM_ADDR_VMCTX};
 
-use crate::compiler::{ArchVisitor, SandboxKind};
+use crate::compiler::ArchVisitor;
 use crate::config::GasMeteringKind;
 use crate::sandbox::Sandbox;
-
-/// The register used for the embedded sandbox to hold the base address of the guest's linear memory.
-const GENERIC_SANDBOX_MEMORY_REG: NativeReg = AUX_TMP_REG;
 
 /// The register used for the linux sandbox to hold the address of the VM context.
 const LINUX_SANDBOX_VMCTX_REG: NativeReg = AUX_TMP_REG;
@@ -101,71 +98,17 @@ fn test_conv_reg() {
     }
 }
 
-macro_rules! with_sandbox_kind {
-    ($input:expr, |$kind:ident| $body:expr) => {
-        match $input {
-            SandboxKind::Linux => {
-                #[allow(non_upper_case_globals)]
-                const $kind: SandboxKind = SandboxKind::Linux;
-                $body
-            }
-            SandboxKind::Generic => {
-                #[allow(non_upper_case_globals)]
-                const $kind: SandboxKind = SandboxKind::Generic;
-                $body
-            }
-        }
-    };
-}
-
 macro_rules! load_store_operand {
-    ($self:ident, $kind:expr, $base:ident, $offset:expr, |$op:ident| $body:expr) => {
-        with_sandbox_kind!($kind, |sandbox_kind| {
-            match sandbox_kind {
-                SandboxKind::Linux => {
-                    if let Some($base) = $base {
-                        // [address + offset]
-                        let $op = reg_indirect(RegSize::R32, conv_reg($base) + $offset);
-                        $body
-                    } else {
-                        // [address] = ..
-                        let $op = abs(RegSize::R32, $offset);
-                        $body
-                    }
-                }
-                SandboxKind::Generic => {
-                    match ($base, $offset) {
-                        // [address] = ..
-                        // (address is in the lower 2GB of the address space)
-                        (None, _) if $offset >= 0 => {
-                            let $op = reg_indirect(RegSize::R64, GENERIC_SANDBOX_MEMORY_REG + $offset);
-                            $body
-                        }
-
-                        // [address] = ..
-                        (None, _) => {
-                            $self.push(mov_imm(TMP_REG, imm32(cast($offset).bitwise_as_u32())));
-                            let $op = base_index(RegSize::R64, GENERIC_SANDBOX_MEMORY_REG, TMP_REG);
-                            $body
-                        }
-
-                        // [base] = ..
-                        (Some($base), 0) => {
-                            $self.push(mov(RegSize::R32, TMP_REG, conv_reg($base)));
-                            let $op = base_index(RegSize::R64, GENERIC_SANDBOX_MEMORY_REG, TMP_REG);
-                            $body
-                        }
-
-                        // [base + offset] = ..
-                        (Some($base), _) => {
-                            $self.push(lea(RegSize::R32, TMP_REG, reg_indirect(RegSize::R32, conv_reg($base) + $offset)));
-                            let $op = base_index(RegSize::R64, GENERIC_SANDBOX_MEMORY_REG, TMP_REG);
-                            $body
-                        }
-                    }
-                }
-            }
-        })
+    ($base:ident, $offset:expr, |$op:ident| $body:expr) => {
+        if let Some($base) = $base {
+            // [address + offset]
+            let $op = reg_indirect(RegSize::R32, conv_reg($base) + $offset);
+            $body
+        } else {
+            // [address] = ..
+            let $op = abs(RegSize::R32, $offset);
+            $body
+        }
     };
 }
 
@@ -239,45 +182,15 @@ where
 
 const GAS_METERING_TRAP_OFFSET: u64 = 3;
 const GAS_COST_LINUX_SANDBOX_OFFSET: usize = 4;
-const GAS_COST_GENERIC_SANDBOX_OFFSET: usize = 7;
 const REP_STOSB_MACHINE_CODE: &[u8] = &[0xf3, 0xaa];
 
 #[derive(Copy, Clone)]
-pub(crate) enum MemsetKind {
+enum MemsetKind {
     Inline,
     Trampoline,
 }
 
-#[cfg(feature = "generic-sandbox")]
-pub(crate) fn indirect_memory_operand(instruction: polkavm_common::program::Instruction) -> Option<(RawReg, i32)> {
-    use polkavm_common::program::Instruction;
-
-    match instruction {
-        Instruction::store_imm_indirect_u8(base, offset, _)
-        | Instruction::store_imm_indirect_u16(base, offset, _)
-        | Instruction::store_imm_indirect_u32(base, offset, _)
-        | Instruction::store_imm_indirect_u64(base, offset, _) => Some((base, offset)),
-
-        Instruction::store_indirect_u8(_, base, offset)
-        | Instruction::store_indirect_u16(_, base, offset)
-        | Instruction::store_indirect_u32(_, base, offset)
-        | Instruction::store_indirect_u64(_, base, offset)
-        | Instruction::load_indirect_u8(_, base, offset)
-        | Instruction::load_indirect_i8(_, base, offset)
-        | Instruction::load_indirect_u16(_, base, offset)
-        | Instruction::load_indirect_i16(_, base, offset)
-        | Instruction::load_indirect_u32(_, base, offset)
-        | Instruction::load_indirect_i32(_, base, offset)
-        | Instruction::load_indirect_u64(_, base, offset) => Some((base, offset)),
-
-        _ => None,
-    }
-}
-
-pub(crate) fn are_we_executing_memset<S>(
-    compiled_module: &crate::compiler::CompiledModule<S>,
-    machine_code_offset: u64,
-) -> Option<MemsetKind>
+fn are_we_executing_memset<S>(compiled_module: &crate::compiler::CompiledModule<S>, machine_code_offset: u64) -> Option<MemsetKind>
 where
     S: Sandbox,
 {
@@ -353,8 +266,6 @@ where
     S: Sandbox,
     G: GasVisitorT,
 {
-    pub const PADDING_BYTE: u8 = 0x90; // NOP
-
     #[inline(always)]
     fn push(&mut self, inst: impl polkavm_assembler::InstructionT) {
         self.0.asm.push(inst);
@@ -363,7 +274,7 @@ where
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn store(&mut self, src: impl Into<RegImm>, base: Option<RawReg>, offset: i32, kind: Size) {
         let src = src.into();
-        load_store_operand!(self, S::KIND, base, offset, |dst| {
+        load_store_operand!(base, offset, |dst| {
             match src {
                 RegImm::Reg(src) => self.push(rex(store(kind, dst, conv_reg(src)))),
                 RegImm::Imm(value) => match kind {
@@ -380,7 +291,7 @@ where
 
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn load(&mut self, dst: RawReg, base: Option<RawReg>, offset: i32, kind: LoadKind) {
-        load_store_operand!(self, S::KIND, base, offset, |src| {
+        load_store_operand!(base, offset, |src| {
             self.push(rex(load(kind, conv_reg(dst), src)));
         });
     }
@@ -561,25 +472,11 @@ where
 
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn vmctx_field(offset: usize) -> MemOp {
-        match S::KIND {
-            SandboxKind::Linux => reg_indirect(RegSize::R64, LINUX_SANDBOX_VMCTX_REG + offset as i32),
-            SandboxKind::Generic => {
-                #[cfg(feature = "generic-sandbox")]
-                {
-                    let offset = crate::sandbox::generic::GUEST_MEMORY_TO_VMCTX_OFFSET as i32 + offset as i32;
-                    reg_indirect(RegSize::R64, GENERIC_SANDBOX_MEMORY_REG + offset)
-                }
-
-                #[cfg(not(feature = "generic-sandbox"))]
-                {
-                    unreachable!();
-                }
-            }
-        }
+        reg_indirect(RegSize::R64, LINUX_SANDBOX_VMCTX_REG + offset as i32)
     }
 
     fn load_vmctx_field_address(&mut self, offset: usize) -> NativeReg {
-        if offset == 0 && matches!(S::KIND, SandboxKind::Linux) {
+        if offset == 0 {
             LINUX_SANDBOX_VMCTX_REG
         } else {
             self.push(lea(RegSize::R64, TMP_REG, Self::vmctx_field(offset)));
@@ -620,9 +517,7 @@ where
         log::trace!("Emitting trampoline: sysenter");
         let label = self.asm.create_label();
 
-        if matches!(S::KIND, SandboxKind::Linux) {
-            self.push(mov_imm64(LINUX_SANDBOX_VMCTX_REG, VM_ADDR_VMCTX));
-        }
+        self.push(mov_imm64(LINUX_SANDBOX_VMCTX_REG, VM_ADDR_VMCTX));
         self.restore_registers_from_vmctx();
         self.push(jmp(Self::vmctx_field(S::offset_table().next_native_program_counter)));
 
@@ -646,41 +541,31 @@ where
         let label = self.ecall_label;
         self.define_label(label);
 
-        match S::KIND {
-            SandboxKind::Linux => {
-                self.save_return_address_to_vmctx();
-                self.save_registers_to_vmctx();
+        self.save_return_address_to_vmctx();
+        self.save_registers_to_vmctx();
 
-                // We don't need the old value, but doing an xchg is sligtly faster than just a normal store.
-                self.asm
-                    .push(mov_imm(TMP_REG, imm32(polkavm_common::zygote::VMCTX_FUTEX_GUEST_ECALLI)));
-                self.asm
-                    .push(xchg_mem(RegSize::R32, TMP_REG, Self::vmctx_field(S::offset_table().futex)));
+        // We don't need the old value, but doing an xchg is sligtly faster than just a normal store.
+        self.asm
+            .push(mov_imm(TMP_REG, imm32(polkavm_common::zygote::VMCTX_FUTEX_GUEST_ECALLI)));
+        self.asm
+            .push(xchg_mem(RegSize::R32, TMP_REG, Self::vmctx_field(S::offset_table().futex)));
 
-                let label_abort = self.asm.forward_declare_label();
-                let label = self.asm.create_label();
-                self.asm.push(pause());
-                self.asm
-                    .push(load(LoadKind::U32, TMP_REG, Self::vmctx_field(S::offset_table().futex)));
-                self.asm
-                    .push(cmp((TMP_REG, imm32(polkavm_common::zygote::VMCTX_FUTEX_GUEST_ECALLI))));
-                branch_to_label(self.asm.reserve::<U1>(), Condition::Equal, label);
-                self.asm.push(cmp((TMP_REG, imm32(polkavm_common::zygote::VMCTX_FUTEX_LONGJUMP))));
-                self.asm.push(jcc_label8(Condition::Equal, label_abort));
-                self.restore_registers_from_vmctx();
-                self.asm.push(ret());
+        let label_abort = self.asm.forward_declare_label();
+        let label = self.asm.create_label();
+        self.asm.push(pause());
+        self.asm
+            .push(load(LoadKind::U32, TMP_REG, Self::vmctx_field(S::offset_table().futex)));
+        self.asm
+            .push(cmp((TMP_REG, imm32(polkavm_common::zygote::VMCTX_FUTEX_GUEST_ECALLI))));
+        branch_to_label(self.asm.reserve::<U1>(), Condition::Equal, label);
+        self.asm.push(cmp((TMP_REG, imm32(polkavm_common::zygote::VMCTX_FUTEX_LONGJUMP))));
+        self.asm.push(jcc_label8(Condition::Equal, label_abort));
+        self.restore_registers_from_vmctx();
+        self.asm.push(ret());
 
-                self.define_label(label_abort);
-                self.push(mov_imm64(TMP_REG, S::address_table().syscall_hostcall));
-                self.push(jmp(TMP_REG));
-            }
-            SandboxKind::Generic => {
-                self.save_return_address_to_vmctx();
-                self.save_registers_to_vmctx();
-                self.push(mov_imm64(TMP_REG, S::address_table().syscall_hostcall));
-                self.push(jmp(TMP_REG));
-            }
-        }
+        self.define_label(label_abort);
+        self.push(mov_imm64(TMP_REG, S::address_table().syscall_hostcall));
+        self.push(jmp(TMP_REG));
     }
 
     pub(crate) fn emit_step_trampoline(&mut self) {
@@ -722,15 +607,7 @@ where
     }
 
     fn emit_rep_stosb(&mut self) {
-        if matches!(S::KIND, SandboxKind::Generic) {
-            self.push(add((RegSize::R64, rdi, GENERIC_SANDBOX_MEMORY_REG)));
-        }
-
         self.asm.push_raw(REP_STOSB_MACHINE_CODE);
-
-        if matches!(S::KIND, SandboxKind::Generic) {
-            self.push(sub((RegSize::R64, rdi, GENERIC_SANDBOX_MEMORY_REG)));
-        }
     }
 
     // This is a slower memset implementation when we're running with gas metering enabled
@@ -957,18 +834,14 @@ where
                 imm32(code_offset),
             ));
             asm
-        } else if matches!(S::KIND, SandboxKind::Linux) {
-            let asm = asm.push(nop8());
-            let asm = asm.push(nop8());
-            asm
         } else {
-            let asm = asm.push(nop11());
-            let asm = asm.push(nop11());
+            let asm = asm.push(nop8());
+            let asm = asm.push(nop8());
             asm
         };
         let asm = asm.push(call_label32(step_label));
         asm.assert_reserved_exactly_as_needed();
-        debug_assert_eq!(step_prelude_length::<S>(), self.asm.len() - origin);
+        debug_assert_eq!(step_prelude_length(), self.asm.len() - origin);
     }
 
     pub(crate) fn emit_gas_metering_stub(&mut self) {
@@ -978,33 +851,19 @@ where
 
         // For Linux sandbox this will be:
         // 49 81 6d 60 ff ff ff 7f              sub qword [r13+0x60], 0x7fffffff
-        //
-        // For generic sandbox this will be:
-        // 49 81 ad 60 f0 ff ff ff ff ff 7f     sub qword [r13-0xfa0],0x7fffffff
         self.push(sub((Self::vmctx_field(S::offset_table().gas), imm64(i32::MAX))));
-        // This will jump 5 bytes (or 8 bytes on generic sandbox) backwards to 0x60 which is the PUSHA instruction
+        // This will jump 5 bytes backwards to 0x60 which is the PUSHA instruction
         // which is invalid in 64-bit, so it will trap with an SIGILL.
         //
         // Note that this is technically a forward-compatibility hazard as this opcode could arguably
         // be reused for something in the future.
 
-        if matches!(S::KIND, SandboxKind::Linux) {
-            debug_assert_eq!(GAS_COST_LINUX_SANDBOX_OFFSET, self.asm.len() - origin - 4); // Offset to bring us from the start of the stub to the gas cost.
-            assert_eq!(Self::vmctx_field(S::offset_table().gas), reg_indirect(RegSize::R64, r13 + 0x60)); // Sanity check.
-            debug_assert!(self.asm.code_mut().ends_with(&[0x49, 0x81, 0x6d, 0x60, 0xff, 0xff, 0xff, 0x7f]));
-            // Offset to bring us from where the trap will trigger to the beginning of the stub.
-            debug_assert_eq!(GAS_METERING_TRAP_OFFSET, (self.asm.len() - origin - 5) as u64);
-            self.asm.push_raw(&[0x78, 0xf9]);
-        } else {
-            debug_assert_eq!(GAS_COST_GENERIC_SANDBOX_OFFSET, self.asm.len() - origin - 4);
-            assert_eq!(Self::vmctx_field(S::offset_table().gas), reg_indirect(RegSize::R64, r13 - 0xfa0)); // Sanity check.
-            debug_assert!(self
-                .asm
-                .code_mut()
-                .ends_with(&[0x49, 0x81, 0xad, 0x60, 0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]));
-            debug_assert_eq!(GAS_METERING_TRAP_OFFSET, (self.asm.len() - origin - 8) as u64);
-            self.asm.push_raw(&[0x78, 0xf6]);
-        }
+        debug_assert_eq!(GAS_COST_LINUX_SANDBOX_OFFSET, self.asm.len() - origin - 4); // Offset to bring us from the start of the stub to the gas cost.
+        assert_eq!(Self::vmctx_field(S::offset_table().gas), reg_indirect(RegSize::R64, r13 + 0x60)); // Sanity check.
+        debug_assert!(self.asm.code_mut().ends_with(&[0x49, 0x81, 0x6d, 0x60, 0xff, 0xff, 0xff, 0x7f]));
+        // Offset to bring us from where the trap will trigger to the beginning of the stub.
+        debug_assert_eq!(GAS_METERING_TRAP_OFFSET, (self.asm.len() - origin - 5) as u64);
+        self.asm.push_raw(&[0x78, 0xf9]);
     }
 
     pub(crate) fn emit_weight(&mut self, offset: usize, cost: u32) {
@@ -1015,71 +874,24 @@ where
 
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn jump_indirect_impl(&mut self, load_imm: Option<(RawReg, i32)>, base: RawReg, offset: i32) {
-        match S::KIND {
-            SandboxKind::Linux => {
-                use polkavm_assembler::amd64::{Scale, SegReg};
+        use polkavm_assembler::amd64::{Scale, SegReg};
 
-                let asm = self.asm.reserve::<U3>();
-                let asm = if offset != 0 {
-                    asm.push(rex(lea(RegSize::R32, TMP_REG, reg_indirect(RegSize::R32, conv_reg(base) + offset))))
-                } else {
-                    asm.push(rex(mov(RegSize::R32, TMP_REG, conv_reg(base))))
-                };
-                let target = TMP_REG;
+        let asm = self.asm.reserve::<U3>();
+        let asm = if offset != 0 {
+            asm.push(rex(lea(RegSize::R32, TMP_REG, reg_indirect(RegSize::R32, conv_reg(base) + offset))))
+        } else {
+            asm.push(rex(mov(RegSize::R32, TMP_REG, conv_reg(base))))
+        };
+        let target = TMP_REG;
 
-                let asm = if let Some((return_register, return_address)) = load_imm {
-                    asm.push(mov_imm(conv_reg(return_register), imm64(return_address)))
-                } else {
-                    asm.push_none()
-                };
+        let asm = if let Some((return_register, return_address)) = load_imm {
+            asm.push(mov_imm(conv_reg(return_register), imm64(return_address)))
+        } else {
+            asm.push_none()
+        };
 
-                let asm = asm.push(jmp(MemOp::IndexScaleOffset(Some(SegReg::gs), RegSize::R64, target, Scale::x8, 0)));
-                asm.assert_reserved_exactly_as_needed();
-            }
-            SandboxKind::Generic => {
-                // On Rosetta 2, indirect jump to a non-canonical address doesn't trigger a SIGBUS right away.
-                // Instead, it jumps to the address, and then triggers a SIGBUS when trying to fetch the instruction.
-                // This means that previous program counter is now lost. There are other ways we can design it (by adding a
-                // dedicated jump table subroutine) but that would be less efficient.
-                // Therefore, let's store the executing address to the program counter before jumping.
-                #[cfg(target_os = "macos")]
-                {
-                    let label_start = self.asm.create_label();
-                    self.asm.push(lea_rip_label(TMP_REG, label_start));
-                    self.push(store(
-                        RegSize::R64,
-                        Self::vmctx_field(S::offset_table().next_native_program_counter),
-                        TMP_REG,
-                    ));
-                }
-
-                // TODO: This also could be more efficient.
-                self.push(lea_rip_label(TMP_REG, self.jump_table_label));
-                self.push(rex(push(conv_reg(base))));
-
-                // Make sure the access is in-bounds.
-                if offset != 0 {
-                    self.push(rex(lea(
-                        RegSize::R32,
-                        conv_reg(base),
-                        reg_indirect(RegSize::R32, conv_reg(base) + offset),
-                    )));
-                } else {
-                    self.push(rex(mov(RegSize::R32, conv_reg(base), conv_reg(base))));
-                }
-
-                self.push(shl_imm(RegSize::R64, conv_reg(base), 3));
-                self.push(add((RegSize::R64, TMP_REG, conv_reg(base))));
-                self.push(rex(pop(conv_reg(base))));
-                self.push(load(LoadKind::U64, TMP_REG, reg_indirect(RegSize::R64, TMP_REG)));
-
-                if let Some((return_register, return_address)) = load_imm {
-                    self.push(rex(mov_imm(conv_reg(return_register), imm64(return_address))));
-                }
-
-                self.push(jmp(TMP_REG));
-            }
-        }
+        let asm = asm.push(jmp(MemOp::IndexScaleOffset(Some(SegReg::gs), RegSize::R64, target, Scale::x8, 0)));
+        asm.assert_reserved_exactly_as_needed();
     }
 
     #[inline(always)]
@@ -1320,13 +1132,6 @@ where
             Self::vmctx_field(S::offset_table().next_native_program_counter),
             rcx,
         ));
-
-        // The generic sandbox clobbers `next_native_program_counter` with the fault address in its
-        // signal handler, so on top of the above it keeps the restart address in a dedicated field
-        // which survives a fault.
-        if matches!(S::KIND, SandboxKind::Generic) {
-            self.push(store(RegSize::R64, Self::vmctx_field(S::offset_table().memset_continuation), rcx));
-        }
 
         let count = conv_reg(Reg::A2.into());
 
@@ -2489,35 +2294,18 @@ where
     Ok(())
 }
 
-pub fn extract_gas_cost<S>(machine_code: &[u8], basic_block_machine_code_offset: usize) -> u32
-where
-    S: Sandbox,
-{
-    let offset = if matches!(S::KIND, SandboxKind::Linux) {
-        debug_assert_eq!(
-            machine_code[basic_block_machine_code_offset..basic_block_machine_code_offset + 4],
-            [0x49, 0x81, 0x6d, 0x60]
-        );
-        GAS_COST_LINUX_SANDBOX_OFFSET
-    } else {
-        debug_assert_eq!(
-            machine_code[basic_block_machine_code_offset..basic_block_machine_code_offset + 5],
-            [0x49, 0x81, 0xad, 0x60, 0xf0]
-        );
-        GAS_COST_GENERIC_SANDBOX_OFFSET
-    } + basic_block_machine_code_offset;
+pub fn extract_gas_cost(machine_code: &[u8], basic_block_machine_code_offset: usize) -> u32 {
+    debug_assert_eq!(
+        machine_code[basic_block_machine_code_offset..basic_block_machine_code_offset + 4],
+        [0x49, 0x81, 0x6d, 0x60]
+    );
+    let offset = GAS_COST_LINUX_SANDBOX_OFFSET + basic_block_machine_code_offset;
 
     let xs = &machine_code[offset..offset + 4];
     u32::from_le_bytes([xs[0], xs[1], xs[2], xs[3]])
 }
 
 #[inline(always)]
-pub fn step_prelude_length<S>() -> usize
-where
-    S: Sandbox,
-{
-    match S::KIND {
-        SandboxKind::Linux => 21,
-        SandboxKind::Generic => 27,
-    }
+pub fn step_prelude_length() -> usize {
+    21
 }

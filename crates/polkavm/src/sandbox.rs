@@ -22,9 +22,6 @@ macro_rules! get_field_offset {
     }};
 }
 
-#[cfg(feature = "generic-sandbox")]
-pub mod generic;
-
 #[cfg(target_os = "linux")]
 pub mod linux;
 
@@ -37,9 +34,6 @@ const _SC_PAGESIZE: core::ffi::c_int = 30;
 extern "C" {
     fn sysconf(name: core::ffi::c_int) -> core::ffi::c_long;
 }
-
-#[cfg(not(target_os = "linux"))]
-use libc::{sysconf, _SC_PAGESIZE};
 
 static NATIVE_PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
@@ -79,7 +73,6 @@ pub struct OffsetTable {
     pub gas: usize,
     pub heap_info: usize,
     pub next_native_program_counter: usize,
-    pub memset_continuation: usize,
     pub next_program_counter: usize,
     pub program_counter: usize,
     pub regs: usize,
@@ -87,8 +80,6 @@ pub struct OffsetTable {
 }
 
 pub(crate) trait Sandbox: Sized {
-    const KIND: SandboxKind;
-
     type Config: SandboxConfig;
     type Error: core::fmt::Debug + core::fmt::Display;
     type Program: SandboxProgram;
@@ -222,8 +213,6 @@ where
 pub(crate) enum GlobalStateKind {
     #[cfg(target_os = "linux")]
     Linux(crate::sandbox::linux::GlobalState),
-    #[cfg(feature = "generic-sandbox")]
-    Generic(crate::sandbox::generic::GlobalState),
 }
 
 impl GlobalStateKind {
@@ -239,20 +228,6 @@ impl GlobalStateKind {
                 }
 
                 #[cfg(not(target_os = "linux"))]
-                {
-                    unreachable!()
-                }
-            }
-            SandboxKind::Generic => {
-                #[cfg(feature = "generic-sandbox")]
-                {
-                    Ok(Self::Generic(
-                        crate::sandbox::generic::GlobalState::new(config)
-                            .map_err(|error| format!("failed to initialize generic sandbox: {error}"))?,
-                    ))
-                }
-
-                #[cfg(not(feature = "generic-sandbox"))]
                 {
                     unreachable!()
                 }
@@ -274,7 +249,7 @@ fn is_sandbox_logging_enabled() -> bool {
     cfg!(test) || log::log_enabled!(target: "polkavm", log::Level::Trace) || log::log_enabled!(target: "polkavm::zygote", log::Level::Trace)
 }
 
-#[cfg(any(target_os = "linux", feature = "generic-sandbox"))]
+#[cfg(target_os = "linux")]
 fn is_start_of_basic_block<S>(module: &Module, compiled_module: &CompiledModule<S>, pc: ProgramCounter) -> bool
 where
     S: Sandbox,
@@ -296,8 +271,7 @@ where
         .is_some_and(|instruction| instruction.starts_new_basic_block())
 }
 
-// This is the same for both sandboxes.
-#[cfg(any(target_os = "linux", feature = "generic-sandbox"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn charge_gas_on_entry<S>(
     module: &Module,
     pc: ProgramCounter,
@@ -323,7 +297,7 @@ where
     };
 
     let origin_address = compiled_module.native_code_offset_to_address(origin);
-    let gas_cost = crate::compiler::extract_gas_cost::<S>(compiled_module.machine_code(), cast(origin).to_usize());
+    let gas_cost = crate::compiler::extract_gas_cost(compiled_module.machine_code(), cast(origin).to_usize());
     let gas_cost = cast(gas_cost).to_i64();
     if gas_cost > gas {
         log::debug!("Not enough gas to start execution at {pc} (0x{native_address:x}, gas metering stub at 0x{origin_address:x}): required={gas_cost}, got={gas}");

@@ -150,27 +150,6 @@ macro_rules! run_tests_on_isa {
                         config.set_crosscheck(true);
                         $test_name(config, $isa);
                     }
-
-                    #[cfg(feature = "generic-sandbox")]
-                    #[test]
-                    fn [<compiler_generic_ $isa_suffix _ $test_name>]() {
-                        let mut config = crate::Config::default();
-                        config.set_backend(Some(crate::BackendKind::Compiler));
-                        config.set_sandbox(Some(crate::SandboxKind::Generic));
-                        config.set_allow_experimental(true);
-                        $test_name(config, $isa);
-                    }
-
-                    #[cfg(feature = "generic-sandbox")]
-                    #[test]
-                    fn [<tracing_generic_ $isa_suffix _ $test_name>]() {
-                        let mut config = crate::Config::default();
-                        config.set_backend(Some(crate::BackendKind::Compiler));
-                        config.set_sandbox(Some(crate::SandboxKind::Generic));
-                        config.set_allow_experimental(true);
-                        config.set_crosscheck(true);
-                        $test_name(config, $isa);
-                    }
                 }
             )+
         }

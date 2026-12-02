@@ -54,14 +54,12 @@ impl BackendKind {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum SandboxKind {
     Linux,
-    Generic,
 }
 
 impl core::fmt::Display for SandboxKind {
     fn fmt(&self, fmt: &mut core::fmt::Formatter) -> core::fmt::Result {
         let name = match self {
             SandboxKind::Linux => "linux",
-            SandboxKind::Generic => "generic",
         };
 
         fmt.write_str(name)
@@ -75,11 +73,9 @@ impl SandboxKind {
             Ok(None)
         } else if s == "linux" {
             Ok(Some(SandboxKind::Linux))
-        } else if s == "generic" {
-            Ok(Some(SandboxKind::Generic))
         } else {
             Err(Error::from_static_str(
-                "invalid value of POLKAVM_SANDBOX; supported values are: 'linux', 'generic'",
+                "invalid value of POLKAVM_SANDBOX; supported values are: 'linux'",
             ))
         }
     }
@@ -91,7 +87,6 @@ impl SandboxKind {
             {
                 match self {
                     SandboxKind::Linux => cfg!(target_os = "linux"),
-                    SandboxKind::Generic => cfg!(feature = "generic-sandbox"),
                 }
             } else {
                 false
@@ -288,7 +283,7 @@ impl Config {
     ///
     /// Default: `None` (automatically pick the best available sandbox)
     ///
-    /// Corresponding environment variable: `POLKAVM_SANDBOX` (`auto`, `linux`, `generic`)
+    /// Corresponding environment variable: `POLKAVM_SANDBOX` (`auto`, `linux`)
     pub fn set_sandbox(&mut self, sandbox: Option<SandboxKind>) -> &mut Self {
         self.sandbox = sandbox;
         self
