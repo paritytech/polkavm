@@ -1,0 +1,16 @@
+pub @main:
+    s1 = a0 * a1
+    a2 = maxs(a2, s1)
+    a3 = maxs(a3, s1)
+    a4 = maxs(a4, s1)
+    a5 = maxs(a5, s1)
+    t0 = maxs(t0, s1)
+    unlikely
+    unlikely
+    unlikely
+    unlikely
+    unlikely
+    unlikely
+    unlikely
+pub @expected_exit: %no_fallthrough
+    trap

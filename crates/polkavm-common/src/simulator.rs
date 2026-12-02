@@ -328,6 +328,9 @@ pub trait Tracer: Sized {
     }
 
     fn on_event(&mut self, _cycle: u32, _instruction: u32, _event: EventKind) {}
+
+    #[cfg(test)]
+    fn on_fast_forward_blocked_by_start_limit(&mut self) {}
 }
 
 impl Tracer for () {
@@ -708,6 +711,7 @@ where
             leading_count_to_retire
         };
 
+        let mut is_start_limit_reached = false;
         let started_mask = {
             const RESOURCES_UNDERFLOW_MASK_I16: i16 = RESOURCES_UNDERFLOW_MASK as u16 as i16;
             let has_no_dependencies: i8x32 = self.rob_dependencies.simd_eq(i32x32::zero()).clamp_to_i8_range();
@@ -749,6 +753,7 @@ where
                         started_mask = started_mask | SLOT_MASKS[position.to_usize()];
                         started_count += 1;
                         if started_count == 5 {
+                            is_start_limit_reached = true;
                             break;
                         }
                     }
@@ -780,7 +785,12 @@ where
 
                     #[cfg(all(test, feature = "logging"))]
                     log::debug!("tick_cycle_avx2[{}]: max_cycles={}", self.cycles, max_cycles);
-                    if max_cycles > 0 {
+                    if is_start_limit_reached {
+                        #[cfg(test)]
+                        if max_cycles > 1 {
+                            self.tracer.on_fast_forward_blocked_by_start_limit();
+                        }
+                    } else if max_cycles > 0 {
                         cycle_count = max_cycles;
                     }
                 }
@@ -3340,6 +3350,69 @@ mod tests {
                 ............................................DeeeeeeeeeeeeeeeE---R  jump 107
             ",
         )
+    }
+
+    #[test]
+    fn test_fast_forward_start_limit() {
+        struct StartLimitTracer<'a>(&'a mut bool);
+
+        impl super::Tracer for StartLimitTracer<'_> {
+            const SHOULD_CALL_ON_EVENT: bool = false;
+
+            fn on_fast_forward_blocked_by_start_limit(&mut self) {
+                *self.0 = true;
+            }
+        }
+
+        let program = "
+                s1 = a0 * a1
+                a2 = maxs(a2, s1)
+                a3 = maxs(a3, s1)
+                a4 = maxs(a4, s1)
+                a5 = maxs(a5, s1)
+                t0 = maxs(t0, s1)
+                unlikely
+                unlikely
+                unlikely
+                unlikely
+                unlikely
+                unlikely
+                unlikely
+                trap
+            ";
+
+        let blob = ProgramBlob::parse(assemble(Some(InstructionSetKind::Latest64), program).unwrap().into()).unwrap();
+        let instructions: Vec<_> = blob.instructions().collect();
+        let mut has_start_limit_event = false;
+        super::run_simulator_for_first_block(
+            blob.code(),
+            InstructionSetKind::Latest64,
+            test_config(),
+            &instructions,
+            StartLimitTracer(&mut has_start_limit_event),
+        );
+        assert!(has_start_limit_event);
+
+        assert_timeline(
+            test_config(),
+            program,
+            "
+                DeeeER..........................................  s1 = a0 * a1
+                D===eeeER.......................................  a2 = maxs(a2, s1)
+                .D==eeeER.......................................  a3 = maxs(a3, s1)
+                .D==eeeER.......................................  a4 = maxs(a4, s1)
+                ..D=eeeER.......................................  a5 = maxs(a5, s1)
+                ..D====eeeER....................................  t0 = maxs(t0, s1)
+                ...DeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeER..  unlikely
+                ...D=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeER.  unlikely
+                ...D=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeER.  unlikely
+                ...D=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeER.  unlikely
+                ....DeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeER.  unlikely
+                ....DeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeER.  unlikely
+                ....D=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeER  unlikely
+                ....D=eeE--------------------------------------R  trap
+            ",
+        );
     }
 
     #[test]
