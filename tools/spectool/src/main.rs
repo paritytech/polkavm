@@ -907,7 +907,7 @@ fn main_generate() {
             let mut timeline_config_clone = timeline_config.clone();
             timeline_config_clone.should_enable_fast_forward = true;
             let (_, block_cycles_fast_forward) =
-                polkavm_common::simulator::timeline_for_instructions(blob.code(), blob.isa(), cache_model, &block, timeline_config.clone());
+                polkavm_common::simulator::timeline_for_instructions(blob.code(), blob.isa(), cache_model, &block, timeline_config_clone);
             assert_eq!(block_cycles, block_cycles_fast_forward);
         }
 
