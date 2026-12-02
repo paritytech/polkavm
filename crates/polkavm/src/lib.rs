@@ -8,15 +8,7 @@
 // TODO: Uncomment this once we get rid of all of the `as` casts:
 // #![deny(clippy::as_conversions)]
 
-#[cfg(all(
-    not(miri),
-    target_arch = "x86_64",
-    any(
-        target_os = "linux",
-        all(feature = "generic-sandbox", any(target_os = "macos", target_os = "freebsd"))
-    ),
-    feature = "std",
-))]
+#[cfg(all(not(miri), target_arch = "x86_64", target_os = "linux", feature = "std"))]
 macro_rules! if_compiler_is_supported {
     ({
         $($if_true:tt)*
@@ -31,15 +23,7 @@ macro_rules! if_compiler_is_supported {
     }
 }
 
-#[cfg(not(all(
-    not(miri),
-    target_arch = "x86_64",
-    any(
-        target_os = "linux",
-        all(feature = "generic-sandbox", any(target_os = "macos", target_os = "freebsd"))
-    ),
-    feature = "std",
-)))]
+#[cfg(not(all(not(miri), target_arch = "x86_64", target_os = "linux", feature = "std")))]
 macro_rules! if_compiler_is_supported {
     ({
         $($if_true:tt)*

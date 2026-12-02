@@ -230,7 +230,6 @@ checksum = "7823ffd00d2b55ebe51750a19f47f2a33cb1f1d135f5cba893379b81c4d44856"
 name = "polkavm"
 version = "0.39.0"
 dependencies = [
- "libc",
  "log",
  "picosimd",
  "polkavm-assembler",

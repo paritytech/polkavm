@@ -12,7 +12,7 @@ use polkavm_common::zygote::{JUMP_TABLE_INVALID_ADDRESS, VM_COMPILER_MAXIMUM_INS
 use crate::error::Error;
 
 use crate::api::CompileError;
-use crate::config::{CustomCodegen, GasMeteringKind, ModuleConfig, SandboxKind};
+use crate::config::{CustomCodegen, GasMeteringKind, ModuleConfig};
 use crate::mutex::Mutex;
 use crate::sandbox::{Sandbox, SandboxInit, SandboxProgram};
 use crate::utils::GuestInit;
@@ -22,9 +22,6 @@ mod amd64;
 
 #[cfg(target_arch = "x86_64")]
 pub use crate::compiler::amd64::{extract_gas_cost, on_page_fault, on_signal_trap, step_prelude_length};
-
-#[cfg(all(target_arch = "x86_64", feature = "generic-sandbox"))]
-pub(crate) use crate::compiler::amd64::{are_we_executing_memset, indirect_memory_operand, MemsetKind};
 
 const CONTINUE_BASIC_BLOCK: usize = 0;
 const END_BASIC_BLOCK_UNCONDITIONAL: usize = 1;
@@ -114,7 +111,6 @@ where
     exports: &'a [ProgramExport<&'a [u8]>],
     gas_metering: Option<GasMeteringKind>,
     gas_visitor: G,
-    jump_table_label: Label,
     program_counter_to_machine_code_offset_list: Vec<(ProgramCounter, u32)>,
     program_counter_to_machine_code_offset_map: HashMap<ProgramCounter, u32>,
     gas_metering_stub_offsets: Vec<u32>,
@@ -242,7 +238,6 @@ where
         let trap_label = asm.forward_declare_label();
         let invalid_jump_label = asm.forward_declare_label();
         let step_label = asm.forward_declare_label();
-        let jump_table_label = asm.forward_declare_label();
         let sbrk_label = asm.forward_declare_label();
         let memset_label = asm.forward_declare_label();
         let div32u_label = asm.forward_declare_label();
@@ -277,7 +272,6 @@ where
             trap_label,
             invalid_jump_label,
             step_label,
-            jump_table_label,
             sbrk_label,
             memset_label,
             div32u_label,
@@ -438,16 +432,6 @@ where
         let sysreturn_address = native_code_origin
             .checked_add_signed(self.asm.get_label_origin_offset_or_panic(label_sysreturn) as i64)
             .expect("overflow");
-
-        match S::KIND {
-            SandboxKind::Linux => {}
-            SandboxKind::Generic => {
-                let native_page_size = crate::sandbox::get_native_page_size();
-                let padded_length = polkavm_common::utils::align_to_next_page_usize(native_page_size, self.asm.len()).unwrap();
-                self.asm.resize(padded_length, ArchVisitor::<S, G>::PADDING_BYTE);
-                self.asm.define_label(self.jump_table_label);
-            }
-        }
 
         let module = {
             let init = SandboxInit {
@@ -1644,7 +1628,7 @@ where
                 Err(index) => {
                     if let Some(next_stub_offset) = self.gas_metering_stub_offsets.get(index) {
                         let basic_block_boundary =
-                            cast(*next_stub_offset).to_u64() - cast(step_prelude_length::<S>()).to_u64() + self.native_code_origin;
+                            cast(*next_stub_offset).to_u64() - cast(step_prelude_length()).to_u64() + self.native_code_origin;
 
                         if machine_code_address == basic_block_boundary {
                             return None;

@@ -1135,7 +1135,6 @@ version = "0.39.0"
 dependencies = [
  "env_logger",
  "image",
- "libc",
  "log",
  "oorandom",
  "paste",

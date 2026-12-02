@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use super::{get_native_page_size, OffsetTable, SandboxInit, SandboxKind};
+use super::{get_native_page_size, OffsetTable, SandboxInit};
 use crate::api::{CompiledModuleKind, MemoryAccessError, MemoryProtection, Module};
 use crate::compiler::CompiledModule;
 use crate::config::{Config, CorePinning, GasMeteringKind};
@@ -1521,8 +1521,6 @@ impl AsMut<[usize]> for JumpTableAllocation {
 }
 
 impl super::Sandbox for Sandbox {
-    const KIND: SandboxKind = SandboxKind::Linux;
-
     type Config = SandboxConfig;
     type Error = Error;
     type Program = SandboxProgram;
@@ -2652,7 +2650,6 @@ impl super::Sandbox for Sandbox {
             gas: get_field_offset!(VmCtx::new(), |base| base.gas.as_ptr()),
             heap_info: get_field_offset!(VmCtx::new(), |base| core::ptr::addr_of!(base.heap_info)),
             next_native_program_counter: get_field_offset!(VmCtx::new(), |base| base.next_native_program_counter.as_ptr()),
-            memset_continuation: usize::MAX,
             next_program_counter: get_field_offset!(VmCtx::new(), |base| base.next_program_counter.as_ptr()),
             program_counter: get_field_offset!(VmCtx::new(), |base| base.program_counter.as_ptr()),
             regs: get_field_offset!(VmCtx::new(), |base| base.regs.as_ptr()),

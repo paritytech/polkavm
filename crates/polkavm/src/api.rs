@@ -32,8 +32,6 @@ if_compiler_is_supported! {
 
         #[cfg(target_os = "linux")]
         use crate::sandbox::linux::Sandbox as SandboxLinux;
-        #[cfg(feature = "generic-sandbox")]
-        use crate::sandbox::generic::Sandbox as SandboxGeneric;
 
         pub(crate) struct EngineState {
             pub(crate) sandboxing_enabled: bool,
@@ -59,16 +57,6 @@ trait IntoResult<T> {
 if_compiler_is_supported! {
     #[cfg(target_os = "linux")]
     impl<T> IntoResult<T> for Result<T, polkavm_linux_raw::Error> {
-        fn into_result(self, message: &str) -> Result<T, Error> {
-            self.map_err(|error| Error::from(error).context(message))
-        }
-    }
-
-    #[cfg(feature = "generic-sandbox")]
-    use crate::sandbox::generic;
-
-    #[cfg(feature = "generic-sandbox")]
-    impl<T> IntoResult<T> for Result<T, generic::Error> {
         fn into_result(self, message: &str) -> Result<T, Error> {
             self.map_err(|error| Error::from(error).context(message))
         }
@@ -154,21 +142,11 @@ impl Engine {
         let (selected_sandbox, state) = if_compiler_is_supported! {
             {
                 if selected_backend == BackendKind::Compiler {
-                    let default_sandbox = if SandboxKind::Linux.is_supported() {
-                        SandboxKind::Linux
-                    } else {
-                        SandboxKind::Generic
-                    };
-
-                    let selected_sandbox = config.sandbox.unwrap_or(default_sandbox);
+                    let selected_sandbox = config.sandbox.unwrap_or(SandboxKind::Linux);
                     log::debug!("Selected sandbox: '{selected_sandbox}'");
 
                     if !selected_sandbox.is_supported() {
                         bail!("the '{selected_sandbox}' backend is not supported on this platform")
-                    }
-
-                    if selected_sandbox == SandboxKind::Generic && !config.allow_experimental {
-                        bail!("cannot use the '{selected_sandbox}' sandbox: this sandbox is not production ready and may be insecure; you can enabled `set_allow_experimental`/`POLKAVM_ALLOW_EXPERIMENTAL` to be able to use it anyway");
                     }
 
                     let sandbox_global = crate::sandbox::GlobalStateKind::new(selected_sandbox, config)?;
@@ -241,8 +219,6 @@ if_compiler_is_supported! {
         pub(crate) enum CompiledModuleKind {
             #[cfg(target_os = "linux")]
             Linux(CompiledModule<SandboxLinux>),
-            #[cfg(feature = "generic-sandbox")]
-            Generic(CompiledModule<SandboxGeneric>),
             Unavailable,
         }
     } else {
@@ -609,20 +585,6 @@ impl Module {
                                     None
                                 }
                             },
-                            SandboxKind::Generic => {
-                                #[cfg(feature = "generic-sandbox")]
-                                match blob.isa() {
-                                    InstructionSetKind::ReviveV1 => compile_module!(SandboxGeneric, build_static_dispatch_table_revive_v1, COMPILER_VISITOR_GENERIC, Generic),
-                                    InstructionSetKind::JamV1 => compile_module!(SandboxGeneric, build_static_dispatch_table_jam_v1, COMPILER_VISITOR_GENERIC, Generic),
-                                    InstructionSetKind::Latest64 => compile_module!(SandboxGeneric, build_static_dispatch_table_latest64, COMPILER_VISITOR_GENERIC, Generic),
-                                }
-
-                                #[cfg(not(feature = "generic-sandbox"))]
-                                {
-                                    log::debug!("Selected sandbox unavailable: 'generic'");
-                                    None
-                                }
-                            },
                         }
                     } else {
                         None
@@ -765,22 +727,6 @@ impl Module {
                         let compiled_instance = SandboxInstance::<SandboxLinux>::spawn_and_load_module(Arc::clone(engine_state), self, outer_instance)?;
                         Some(InstanceBackend::CompiledLinux(compiled_instance))
                     },
-                    #[cfg(feature = "generic-sandbox")]
-                    CompiledModuleKind::Generic(..) => {
-                        let outer_instance = match outer_instance {
-                            Some(outer_instance) => {
-                                let outer_module = &outer_instance.module;
-                                #[allow(clippy::match_wildcard_for_single_variants)]
-                                match outer_instance.backend {
-                                    InstanceBackend::CompiledGeneric(ref outer_instance) if outer_module.engine_state_pointer() == self.engine_state_pointer() => Some(outer_instance),
-                                    _ => return Err(Error::from_static_str("failed to instantiate module: received incompatible outer instance")),
-                                }
-                            },
-                            None => None,
-                        };
-                        let compiled_instance = SandboxInstance::<SandboxGeneric>::spawn_and_load_module(Arc::clone(engine_state), self, outer_instance)?;
-                        Some(InstanceBackend::CompiledGeneric(compiled_instance))
-                    },
                     CompiledModuleKind::Unavailable => None
                 }
             }} else {
@@ -864,8 +810,6 @@ impl Module {
                 match self.state().compiled_module {
                     #[cfg(target_os = "linux")]
                     CompiledModuleKind::Linux(ref module) => Some(module.machine_code()),
-                    #[cfg(feature = "generic-sandbox")]
-                    CompiledModuleKind::Generic(ref module) => Some(module.machine_code()),
                     CompiledModuleKind::Unavailable => None,
                 }
             } else {
@@ -884,8 +828,6 @@ impl Module {
                 match self.state().compiled_module {
                     #[cfg(target_os = "linux")]
                     CompiledModuleKind::Linux(..) => Some(polkavm_common::zygote::VM_ADDR_NATIVE_CODE),
-                    #[cfg(feature = "generic-sandbox")]
-                    CompiledModuleKind::Generic(..) => None,
                     CompiledModuleKind::Unavailable => None,
                 }
             } else {
@@ -913,8 +855,6 @@ impl Module {
                 match self.state().compiled_module {
                     #[cfg(target_os = "linux")]
                     CompiledModuleKind::Linux(ref module) => Some(module.program_counter_to_machine_code_offset()),
-                    #[cfg(feature = "generic-sandbox")]
-                    CompiledModuleKind::Generic(ref module) => Some(module.program_counter_to_machine_code_offset()),
                     CompiledModuleKind::Unavailable => None,
                 }
             } else {
@@ -1019,8 +959,6 @@ if_compiler_is_supported! {
         enum InstanceBackend {
             #[cfg(target_os = "linux")]
             CompiledLinux(SandboxInstance<SandboxLinux>),
-            #[cfg(feature = "generic-sandbox")]
-            CompiledGeneric(SandboxInstance<SandboxGeneric>),
             Interpreted(InterpretedInstance),
         }
     } else {
@@ -1120,11 +1058,6 @@ if_compiler_is_supported! {
                         let $backend = $backend.sandbox();
                         $e
                     },
-                    #[cfg(feature = "generic-sandbox")]
-                    InstanceBackend::CompiledGeneric(ref $backend) => {
-                        let $backend = $backend.sandbox();
-                        $e
-                    },
                     InstanceBackend::Interpreted(ref $backend) => $e,
                 }
             };
@@ -1133,11 +1066,6 @@ if_compiler_is_supported! {
                 match $itself {
                     #[cfg(target_os = "linux")]
                     InstanceBackend::CompiledLinux(ref mut $backend) => {
-                        let $backend = $backend.sandbox_mut();
-                        $e
-                    },
-                    #[cfg(feature = "generic-sandbox")]
-                    InstanceBackend::CompiledGeneric(ref mut $backend) => {
                         let $backend = $backend.sandbox_mut();
                         $e
                     },
