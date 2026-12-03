@@ -508,6 +508,30 @@ extern "C" fn max_zero_const_64() -> u64 {
 }
 
 #[polkavm_derive::polkavm_export]
+extern "C" fn min_zero_first_operand(a0: i64) -> i64 {
+    unsafe {
+        let output;
+        core::arch::asm!(
+            "min a0, zero, a0",
+            inout("a0") a0 => output,
+        );
+        output
+    }
+}
+
+#[polkavm_derive::polkavm_export]
+extern "C" fn max_zero_first_operand(a0: i64) -> i64 {
+    unsafe {
+        let output;
+        core::arch::asm!(
+            "max a0, zero, a0",
+            inout("a0") a0 => output,
+        );
+        output
+    }
+}
+
+#[polkavm_derive::polkavm_export]
 extern "C" fn orc_b_source(a0: u64) -> u64 {
     unsafe {
         let output;
