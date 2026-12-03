@@ -1740,7 +1740,7 @@ enum MinMax {
 fn emit_minmax(
     kind: MinMax,
     dst: Reg,
-    src1: Option<Reg>,
+    src1: Reg,
     src2: Option<Reg>,
     tmp: Reg,
     mut emit: impl FnMut(InstExt<SectionTarget, SectionTarget>),
@@ -1751,38 +1751,36 @@ fn emit_minmax(
     //   dst = src2 if tmp == 0
 
     assert_ne!(dst, tmp);
-    assert_ne!(Some(tmp), src1);
+    assert_ne!(tmp, src1);
     assert_ne!(Some(tmp), src2);
     assert_ne!(Some(dst), src2);
 
+    let src1_operand = RegImm::Reg(src1);
+    let src2_operand = src2.map_or(RegImm::Imm(0), RegImm::Reg);
     let (cmp_src1, cmp_src2, cmp_kind) = match kind {
-        MinMax::MinUnsigned => (src1, src2, AnyAnyKind::SetLessThanUnsigned32),
-        MinMax::MaxUnsigned => (src2, src1, AnyAnyKind::SetLessThanUnsigned32),
-        MinMax::MinSigned => (src1, src2, AnyAnyKind::SetLessThanSigned32),
-        MinMax::MaxSigned => (src2, src1, AnyAnyKind::SetLessThanSigned32),
-        MinMax::MinUnsigned64 => (src1, src2, AnyAnyKind::SetLessThanUnsigned64),
-        MinMax::MaxUnsigned64 => (src2, src1, AnyAnyKind::SetLessThanUnsigned64),
-        MinMax::MinSigned64 => (src1, src2, AnyAnyKind::SetLessThanSigned64),
-        MinMax::MaxSigned64 => (src2, src1, AnyAnyKind::SetLessThanSigned64),
+        MinMax::MinUnsigned => (src1_operand, src2_operand, AnyAnyKind::SetLessThanUnsigned32),
+        MinMax::MaxUnsigned => (src2_operand, src1_operand, AnyAnyKind::SetLessThanUnsigned32),
+        MinMax::MinSigned => (src1_operand, src2_operand, AnyAnyKind::SetLessThanSigned32),
+        MinMax::MaxSigned => (src2_operand, src1_operand, AnyAnyKind::SetLessThanSigned32),
+        MinMax::MinUnsigned64 => (src1_operand, src2_operand, AnyAnyKind::SetLessThanUnsigned64),
+        MinMax::MaxUnsigned64 => (src2_operand, src1_operand, AnyAnyKind::SetLessThanUnsigned64),
+        MinMax::MinSigned64 => (src1_operand, src2_operand, AnyAnyKind::SetLessThanSigned64),
+        MinMax::MaxSigned64 => (src2_operand, src1_operand, AnyAnyKind::SetLessThanSigned64),
     };
 
     emit(InstExt::Basic(BasicInst::AnyAny {
         kind: cmp_kind,
         dst: tmp,
-        src1: cmp_src1.map_or(RegImm::Imm(0), RegImm::Reg),
-        src2: cmp_src2.map_or(RegImm::Imm(0), RegImm::Reg),
+        src1: cmp_src1,
+        src2: cmp_src2,
     }));
 
-    if let Some(src1) = src1 {
-        emit(InstExt::Basic(BasicInst::MoveReg { dst, src: src1 }));
-    } else {
-        emit(InstExt::Basic(BasicInst::LoadImmediate { dst: tmp, imm: 0 }));
-    }
+    emit(InstExt::Basic(BasicInst::MoveReg { dst, src: src1 }));
 
     emit(InstExt::Basic(BasicInst::Cmov {
         kind: CmovKind::EqZero,
         dst,
-        src: src2.map_or(RegImm::Imm(0), RegImm::Reg),
+        src: src2_operand,
         cond: tmp,
     }));
 }
@@ -1837,7 +1835,7 @@ fn resolve_simple_zero_register_usage(
             K::Maximum => MinMax::MaxSigned64,
             _ => unreachable!(),
         };
-        let src = cast_reg_non_zero(if src1 == RReg::Zero { src2 } else { src1 }).unwrap();
+        let src = cast_reg_non_zero(if src1 == RReg::Zero { src2 } else { src1 }).unwrap().unwrap();
         emit_minmax(kind, dst, src, None, Reg::E2, &mut emit);
         return true;
     }
@@ -2613,28 +2611,28 @@ fn convert_instruction(
                     }));
                 }
                 AtomicKind::MaxSigned32 => {
-                    emit_minmax(MinMax::MaxSigned, new_value, Some(old_value), operand, Reg::E2, &mut emit);
+                    emit_minmax(MinMax::MaxSigned, new_value, old_value, operand, Reg::E2, &mut emit);
                 }
                 AtomicKind::MinSigned32 => {
-                    emit_minmax(MinMax::MinSigned, new_value, Some(old_value), operand, Reg::E2, &mut emit);
+                    emit_minmax(MinMax::MinSigned, new_value, old_value, operand, Reg::E2, &mut emit);
                 }
                 AtomicKind::MaxUnsigned32 => {
-                    emit_minmax(MinMax::MaxUnsigned, new_value, Some(old_value), operand, Reg::E2, &mut emit);
+                    emit_minmax(MinMax::MaxUnsigned, new_value, old_value, operand, Reg::E2, &mut emit);
                 }
                 AtomicKind::MinUnsigned32 => {
-                    emit_minmax(MinMax::MinUnsigned, new_value, Some(old_value), operand, Reg::E2, &mut emit);
+                    emit_minmax(MinMax::MinUnsigned, new_value, old_value, operand, Reg::E2, &mut emit);
                 }
                 AtomicKind::MaxSigned64 => {
-                    emit_minmax(MinMax::MaxSigned64, new_value, Some(old_value), operand, Reg::E2, &mut emit);
+                    emit_minmax(MinMax::MaxSigned64, new_value, old_value, operand, Reg::E2, &mut emit);
                 }
                 AtomicKind::MinSigned64 => {
-                    emit_minmax(MinMax::MinSigned64, new_value, Some(old_value), operand, Reg::E2, &mut emit);
+                    emit_minmax(MinMax::MinSigned64, new_value, old_value, operand, Reg::E2, &mut emit);
                 }
                 AtomicKind::MaxUnsigned64 => {
-                    emit_minmax(MinMax::MaxUnsigned64, new_value, Some(old_value), operand, Reg::E2, &mut emit);
+                    emit_minmax(MinMax::MaxUnsigned64, new_value, old_value, operand, Reg::E2, &mut emit);
                 }
                 AtomicKind::MinUnsigned64 => {
-                    emit_minmax(MinMax::MinUnsigned64, new_value, Some(old_value), operand, Reg::E2, &mut emit);
+                    emit_minmax(MinMax::MinUnsigned64, new_value, old_value, operand, Reg::E2, &mut emit);
                 }
             }
 
