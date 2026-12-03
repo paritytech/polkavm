@@ -1832,35 +1832,13 @@ fn resolve_simple_zero_register_usage(
             return true;
         }
 
-        let tmp = Reg::E2;
-        let src1 = cast_reg_any(src1).unwrap();
-        let src2 = cast_reg_any(src2).unwrap();
-        let less_than = AnyAnyKind::SetLessThanSigned64;
-        let (kind, cmp_src1, cmp_src2) = match kind {
-            K::Minimum => (less_than, src1, src2),
-            K::Maximum => (less_than, src2, src1),
+        let kind = match kind {
+            K::Minimum => MinMax::MinSigned64,
+            K::Maximum => MinMax::MaxSigned64,
             _ => unreachable!(),
         };
-
-        emit(InstExt::Basic(BasicInst::AnyAny {
-            kind,
-            dst: tmp,
-            src1: cmp_src1,
-            src2: cmp_src2,
-        }));
-
-        match src1 {
-            RegImm::Reg(src) => emit(InstExt::Basic(BasicInst::MoveReg { dst, src })),
-            RegImm::Imm(imm) => emit(InstExt::Basic(BasicInst::LoadImmediate { dst, imm })),
-        }
-
-        emit(InstExt::Basic(BasicInst::Cmov {
-            kind: CmovKind::EqZero,
-            dst,
-            src: src2,
-            cond: tmp,
-        }));
-
+        let src = cast_reg_non_zero(if src1 == RReg::Zero { src2 } else { src1 }).unwrap();
+        emit_minmax(kind, dst, src, None, Reg::E2, &mut emit);
         return true;
     }
 

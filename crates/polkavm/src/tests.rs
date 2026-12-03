@@ -6024,6 +6024,20 @@ fn test_blob_max_zero_const_64(args: TestBlobArgs) {
     assert_eq!(i.call::<(), u64>("max_zero_const_64", ()).unwrap(), 0);
 }
 
+fn test_blob_min_zero_first_operand(args: TestBlobArgs) {
+    let elf = args.get_test_program();
+    let mut i = TestInstance::new(&args, elf);
+    assert_eq!(i.call::<(i64,), i64>("min_zero_first_operand", (-5,)).unwrap(), -5);
+    assert_eq!(i.call::<(i64,), i64>("min_zero_first_operand", (5,)).unwrap(), 0);
+}
+
+fn test_blob_max_zero_first_operand(args: TestBlobArgs) {
+    let elf = args.get_test_program();
+    let mut i = TestInstance::new(&args, elf);
+    assert_eq!(i.call::<(i64,), i64>("max_zero_first_operand", (5,)).unwrap(), 5);
+    assert_eq!(i.call::<(i64,), i64>("max_zero_first_operand", (-5,)).unwrap(), 0);
+}
+
 fn test_blob_orc_b_source(args: TestBlobArgs) {
     let elf = args.get_test_program();
     let mut i = TestInstance::new(&args, elf);
@@ -7664,6 +7678,8 @@ run_test_blob_tests! {
     test_blob_xnor_zero_const_64
     test_blob_min_zero_const_64
     test_blob_max_zero_const_64
+    test_blob_min_zero_first_operand
+    test_blob_max_zero_first_operand
     test_blob_orc_b_source
     test_blob_jump_table_with_constant_index
 }
