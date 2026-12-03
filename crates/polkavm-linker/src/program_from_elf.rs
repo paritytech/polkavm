@@ -1881,7 +1881,7 @@ fn emit_or_combine_byte(location: SectionTarget, dst: Reg, src: Reg, mut emit: i
     let op_reg = dst;
     let cmp_reg = Reg::E1;
     let tmp_reg = Reg::E2;
-    let mask_reg = if dst != src { src } else { Reg::E3 };
+    let mask_reg = Reg::E3;
     let range = 0..64;
 
     log::warn!("Emulating orc.b at {:?} with an instruction sequence", location);
