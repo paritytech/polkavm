@@ -508,6 +508,19 @@ extern "C" fn max_zero_const_64() -> u64 {
 }
 
 #[polkavm_derive::polkavm_export]
+extern "C" fn orc_b_source(a0: u64) -> u64 {
+    unsafe {
+        let output;
+        core::arch::asm!(
+            "orc.b a1, a0",
+            inout("a0") a0 => output,
+            out("a1") _,
+        );
+        output
+    }
+}
+
+#[polkavm_derive::polkavm_export]
 extern "C" fn jump_table_with_constant_index() -> u32 {
     unsafe {
         let output;
