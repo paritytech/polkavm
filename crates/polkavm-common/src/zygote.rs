@@ -89,7 +89,7 @@ pub const LAST_USED_FD: i32 = FD_LIFETIME_PIPE;
 /// The address where the native code starts inside of the VM.
 ///
 /// This is not directly accessible by the program running inside of the VM.
-pub const VM_ADDR_NATIVE_CODE: u64 = 0x100000000;
+pub const VM_ADDR_NATIVE_CODE: u64 = 0x100010000;
 
 /// The address where the indirect jump table starts inside of the VM.
 ///
@@ -453,6 +453,6 @@ static_assert!(VM_ADDR_JUMP_TABLE.count_ones() == 1);
 static_assert!((1 << VM_ADDR_JUMP_TABLE.trailing_zeros()) == VM_ADDR_JUMP_TABLE);
 
 static_assert!(VM_SANDBOX_MAXIMUM_NATIVE_CODE_SIZE >= crate::abi::VM_MAXIMUM_CODE_SIZE * VM_COMPILER_MAXIMUM_INSTRUCTION_LENGTH);
-static_assert!(VM_ADDR_NATIVE_CODE > 0xffffffff);
+static_assert!(VM_ADDR_NATIVE_CODE >= 0x100000000 + crate::abi::VM_MAX_PAGE_SIZE as u64);
 static_assert!(VM_ADDR_VMCTX > 0xffffffff);
 static_assert!(VM_ADDR_NATIVE_STACK_LOW > 0xffffffff);

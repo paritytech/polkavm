@@ -373,8 +373,9 @@ impl Module {
     }
 
     if_compiler_is_supported! {
-        pub(crate) fn address_to_page(&self, address: u32) -> u32 {
-            address >> self.state().page_shift
+        pub(crate) fn page_range(&self, address: u32, length: u32) -> (u32, u32) {
+            let page_shift = self.state().page_shift;
+            (address >> page_shift, (address + (length - 1)) >> page_shift)
         }
     }
 
@@ -1807,8 +1808,19 @@ impl RawInstance {
             });
         }
 
-        access_backend!(self.backend, |mut backend| backend
-            .change_memory_protection(address, length, protection))
+        let result = access_backend!(self.backend, |mut backend| backend
+            .change_memory_protection(address, length, protection));
+
+        if let Some(ref mut crosscheck) = self.crosscheck_instance {
+            let expected_success = crosscheck.change_memory_protection(address, length, protection).is_ok();
+            let success = result.is_ok();
+            if success != expected_success {
+                let address_end = u64::from(address) + u64::from(length);
+                panic!("change_memory_protection: crosscheck mismatch, range = 0x{address:x}..0x{address_end:x}, interpreter = {expected_success}, backend = {success}");
+            }
+        }
+
+        result
     }
 
     /// Frees the given page(s).
@@ -1822,6 +1834,10 @@ impl RawInstance {
 
         if !self.module.is_multiple_of_page_size(address) {
             return Err("address not a multiple of page size".into());
+        }
+
+        if u64::from(address) + u64::from(length) > 0x100000000 {
+            return Err("address range exceeds the address space".into());
         }
 
         access_backend!(self.backend, |mut backend| backend
