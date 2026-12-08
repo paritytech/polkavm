@@ -1103,7 +1103,7 @@ fn prepare_vmctx() -> Result<(Fd, Mmap), Error> {
 
 fn prepare_memory() -> Result<(Fd, Mmap), Error> {
     let memfd = create_empty_memfd(cstr!("polkavm_memory"))?;
-    linux_raw::sys_ftruncate(memfd.borrow(), linux_raw::c_ulong::from(u32::MAX))?;
+    linux_raw::sys_ftruncate(memfd.borrow(), linux_raw::c_ulong::from(u32::MAX) + 1)?;
     linux_raw::sys_fcntl(
         memfd.borrow(),
         linux_raw::F_ADD_SEALS,
@@ -1113,7 +1113,7 @@ fn prepare_memory() -> Result<(Fd, Mmap), Error> {
     let vmctx = unsafe {
         linux_raw::Mmap::map(
             core::ptr::null_mut(),
-            u32::MAX as usize,
+            u32::MAX as usize + 1,
             linux_raw::PROT_READ | linux_raw::PROT_WRITE,
             linux_raw::MAP_SHARED,
             Some(memfd.borrow()),
@@ -2287,12 +2287,10 @@ impl super::Sandbox for Sandbox {
         assert!(self.dynamic_paging_enabled);
         debug_assert_ne!(size, 0);
 
-        let module = self.module.as_ref().unwrap();
-        let page_start = module.address_to_page(module.round_to_page_size_down(address));
-        let page_end = module.address_to_page(module.round_to_page_size_down(address + size - 1));
+        let page_range = self.module.as_ref().unwrap().page_range(address, size);
         match minimum_protection {
-            MemoryProtection::Read => self.page_set_present.contains((page_start, page_end)),
-            MemoryProtection::ReadWrite => self.page_set_writable.contains((page_start, page_end)),
+            MemoryProtection::Read => self.page_set_present.contains(page_range),
+            MemoryProtection::ReadWrite => self.page_set_writable.contains(page_range),
         }
     }
 
@@ -2354,10 +2352,8 @@ impl super::Sandbox for Sandbox {
                 Err(error) => Err(MemoryAccessError::Error(error.into())),
             }
         } else {
-            let module = self.module.as_ref().unwrap();
-            let page_start = module.address_to_page(module.round_to_page_size_down(address));
-            let page_end = module.address_to_page(module.round_to_page_size_down(address + slice.len() as u32 - 1));
-            if !self.page_set_present.contains((page_start, page_end)) {
+            let page_range = self.module.as_ref().unwrap().page_range(address, slice.len() as u32);
+            if !self.page_set_present.contains(page_range) {
                 return Err(MemoryAccessError::OutOfRangeAccess {
                     address,
                     length: cast(slice.len()).to_u64(),
@@ -2420,9 +2416,7 @@ impl super::Sandbox for Sandbox {
                 Err(error) => Err(MemoryAccessError::Error(error.into())),
             }
         } else {
-            let page_start = module.address_to_page(module.round_to_page_size_down(address));
-            let page_end = module.address_to_page(module.round_to_page_size_down(address + data.len() as u32 - 1));
-            if !self.page_set_writable.contains((page_start, page_end)) {
+            if !self.page_set_writable.contains(module.page_range(address, data.len() as u32)) {
                 return Err(MemoryAccessError::OutOfRangeAccess {
                     address,
                     length: cast(data.len()).to_u64(),
@@ -2492,8 +2486,7 @@ impl super::Sandbox for Sandbox {
                 return Err(MemoryAccessError::Error(error.into()));
             }
         } else {
-            let page_start = module.address_to_page(module.round_to_page_size_down(address));
-            let page_end = module.address_to_page(module.round_to_page_size_down(address + length - 1));
+            let page_range = module.page_range(address, length);
 
             if memory_protection.is_some() {
                 debug_assert!(module.is_multiple_of_page_size(address));
@@ -2502,7 +2495,7 @@ impl super::Sandbox for Sandbox {
 
             match memory_protection {
                 None => {
-                    if !self.page_set_writable.contains((page_start, page_end)) {
+                    if !self.page_set_writable.contains(page_range) {
                         return Err(MemoryAccessError::OutOfRangeAccess {
                             address,
                             length: u64::from(length),
@@ -2513,34 +2506,34 @@ impl super::Sandbox for Sandbox {
                     return Ok(());
                 }
                 Some(MemoryProtection::Read) => {
-                    if !self.page_set_present.is_whole_region_empty((page_start, page_end)) {
+                    if !self.page_set_present.is_whole_region_empty(page_range) {
                         self.madvise_remove(address, length)
                             .map_err(|error| MemoryAccessError::Error(error.into()))?;
-                        self.page_set_writable.remove((page_start, page_end));
+                        self.page_set_writable.remove(page_range);
                     }
 
                     if let Err(error) = self.uffdio_zeropage(address, length) {
-                        self.page_set_present.remove((page_start, page_end));
+                        self.page_set_present.remove(page_range);
                         return Err(error);
                     }
 
-                    self.page_set_present.insert((page_start, page_end));
+                    self.page_set_present.insert(page_range);
                     self.uffdio_writeprotect(address, length, MemoryProtection::Read)?;
                 }
                 Some(MemoryProtection::ReadWrite) => {
-                    if !self.page_set_present.is_whole_region_empty((page_start, page_end)) {
+                    if !self.page_set_present.is_whole_region_empty(page_range) {
                         self.madvise_remove(address, length)
                             .map_err(|error| MemoryAccessError::Error(error.into()))?;
                     }
 
                     if let Err(error) = self.uffdio_zeropage(address, length) {
-                        self.page_set_present.remove((page_start, page_end));
-                        self.page_set_writable.remove((page_start, page_end));
+                        self.page_set_present.remove(page_range);
+                        self.page_set_writable.remove(page_range);
                         return Err(error);
                     }
 
-                    self.page_set_present.insert((page_start, page_end));
-                    self.page_set_writable.insert((page_start, page_end));
+                    self.page_set_present.insert(page_range);
+                    self.page_set_writable.insert(page_range);
                 }
             }
         }
@@ -2562,10 +2555,8 @@ impl super::Sandbox for Sandbox {
             length
         );
 
-        let module = self.module.as_ref().unwrap();
-        let page_start = module.address_to_page(module.round_to_page_size_down(address));
-        let page_end = module.address_to_page(module.round_to_page_size_down(address + length - 1));
-        if !self.page_set_present.contains((page_start, page_end)) {
+        let page_range = self.module.as_ref().unwrap().page_range(address, length);
+        if !self.page_set_present.contains(page_range) {
             return Err(MemoryAccessError::OutOfRangeAccess {
                 address,
                 length: u64::from(length),
@@ -2575,8 +2566,8 @@ impl super::Sandbox for Sandbox {
         self.uffdio_writeprotect(address, length, protection)?;
 
         match protection {
-            MemoryProtection::Read => self.page_set_writable.remove((page_start, page_end)),
-            MemoryProtection::ReadWrite => self.page_set_writable.insert((page_start, page_end)),
+            MemoryProtection::Read => self.page_set_writable.remove(page_range),
+            MemoryProtection::ReadWrite => self.page_set_writable.insert(page_range),
         }
 
         Ok(())
@@ -2596,15 +2587,13 @@ impl super::Sandbox for Sandbox {
         } else {
             self.madvise_remove(address, length)?;
 
-            if address <= 0x10000 && length >= 0xffff0000 {
+            if address <= 0x10000 && u64::from(address) + u64::from(length) >= 0x100000000 {
                 self.page_set_present.clear();
                 self.page_set_writable.clear();
             } else {
-                let module = self.module.as_ref().unwrap();
-                let page_start = module.address_to_page(module.round_to_page_size_down(address));
-                let page_end = module.address_to_page(module.round_to_page_size_down(address + length - 1));
-                self.page_set_present.remove((page_start, page_end));
-                self.page_set_writable.remove((page_start, page_end));
+                let page_range = self.module.as_ref().unwrap().page_range(address, length);
+                self.page_set_present.remove(page_range);
+                self.page_set_writable.remove(page_range);
             }
 
             Ok(())

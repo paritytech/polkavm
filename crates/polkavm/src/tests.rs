@@ -2986,11 +2986,6 @@ fn dynamic_paging_freeing_pages(mut engine_config: Config, isa: InstructionSetKi
 fn dynamic_paging_protect_memory(mut engine_config: Config, isa: InstructionSetKind) {
     engine_config.set_allow_dynamic_paging(true);
 
-    if engine_config.crosscheck() {
-        // TODO: This is currently broken due to a different stepping behavior when page faults are involved.
-        return;
-    }
-
     let _ = env_logger::try_init();
 
     let engine = Engine::new(&engine_config).unwrap();
@@ -3284,6 +3279,188 @@ fn dynamic_paging_read_at_top_of_address_space(mut engine_config: Config, isa: I
     instance.set_next_program_counter(offsets[0]);
     let segfault = expect_segfault(instance.run().unwrap());
     assert_eq!(segfault.page_address, 0xfffff000);
+
+    instance
+        .zero_memory_with_memory_protection(0xfffff000, page_size, MemoryProtection::ReadWrite)
+        .unwrap();
+    match_interrupt!(instance.run().unwrap(), InterruptKind::Trap);
+    assert_eq!(instance.reg(Reg::A0), 0);
+    assert_eq!(instance.program_counter(), Some(offsets[0]));
+}
+
+fn dynamic_paging_write_at_top_of_address_space(mut engine_config: Config, isa: InstructionSetKind) {
+    engine_config.set_allow_dynamic_paging(true);
+
+    let _ = env_logger::try_init();
+
+    let engine = Engine::new(&engine_config).unwrap();
+    let page_size = get_native_page_size() as u32;
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_code(
+        &[
+            asm::store_imm_u32(cast(0xfffffffd_u32).bitwise_as_i32(), cast(0xffffffff).bitwise_as_i32()),
+            asm::ret(),
+        ],
+        &[],
+    );
+
+    let blob = ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap();
+    let mut module_config = ModuleConfig::new();
+    module_config.set_page_size(page_size);
+    module_config.set_dynamic_paging(true);
+    let module = Module::from_blob(&engine, &module_config, blob).unwrap();
+    let offsets: Vec<_> = module.blob().instructions().map(|inst| inst.offset).collect();
+
+    let mut instance = module.instantiate().unwrap();
+    instance
+        .zero_memory_with_memory_protection(0xfffff000, page_size, MemoryProtection::ReadWrite)
+        .unwrap();
+    instance.set_reg(Reg::RA, crate::RETURN_TO_HOST);
+    instance.set_next_program_counter(offsets[0]);
+    assert_eq!(instance.read_u8(0xffffffff).unwrap(), 0);
+    match_interrupt!(instance.run().unwrap(), InterruptKind::Trap);
+    assert_eq!(instance.read_u8(0xffffffff).unwrap(), 0);
+    assert_eq!(instance.read_u32(0xfffffffc).unwrap(), 0);
+
+    instance.protect_memory(0xfffff000, page_size).unwrap();
+    instance.set_next_program_counter(offsets[0]);
+    let segfault = expect_segfault(instance.run().unwrap());
+    assert_eq!(segfault.page_address, 0xfffff000);
+    assert!(segfault.is_write_protected);
+    assert_eq!(instance.program_counter(), Some(offsets[0]));
+    assert_eq!(instance.read_u32(0xfffffffc).unwrap(), 0);
+}
+
+fn dynamic_paging_host_memory_access_at_top_of_address_space(mut engine_config: Config, isa: InstructionSetKind) {
+    engine_config.set_allow_dynamic_paging(true);
+
+    let _ = env_logger::try_init();
+
+    let engine = Engine::new(&engine_config).unwrap();
+    let page_size = get_native_page_size() as u32;
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_code(&[asm::ret()], &[]);
+
+    let blob = ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap();
+    let mut module_config = ModuleConfig::new();
+    module_config.set_page_size(page_size);
+    module_config.set_dynamic_paging(true);
+    let module = Module::from_blob(&engine, &module_config, blob).unwrap();
+
+    let mut instance = module.instantiate().unwrap();
+    instance
+        .zero_memory_with_memory_protection(0xfffff000, page_size, MemoryProtection::ReadWrite)
+        .unwrap();
+    assert!(instance.is_memory_accessible(0xffffffff, 1, MemoryProtection::ReadWrite));
+    instance.write_u8(0xffffffff, 0xaa).unwrap();
+    assert_eq!(instance.read_u8(0xffffffff).unwrap(), 0xaa);
+    instance.zero_memory(0xffffffff, 1).unwrap();
+    assert_eq!(instance.read_u8(0xffffffff).unwrap(), 0);
+
+    instance.protect_memory(0xfffff000, page_size).unwrap();
+    assert!(!instance.is_memory_accessible(0xffffffff, 1, MemoryProtection::ReadWrite));
+    assert!(instance.write_u8(0xffffffff, 0xaa).is_err());
+    instance.unprotect_memory(0xfffff000, page_size).unwrap();
+    instance.write_u8(0xffffffff, 0xbb).unwrap();
+    assert_eq!(instance.read_u8(0xffffffff).unwrap(), 0xbb);
+
+    instance.free_pages(0xfffff000, page_size).unwrap();
+    assert!(!instance.is_memory_accessible(0xffffffff, 1, MemoryProtection::Read));
+    assert!(instance.read_u8(0xffffffff).is_err());
+}
+
+fn dynamic_paging_free_pages_past_top_of_address_space(mut engine_config: Config, isa: InstructionSetKind) {
+    engine_config.set_allow_dynamic_paging(true);
+
+    let _ = env_logger::try_init();
+
+    let engine = Engine::new(&engine_config).unwrap();
+    let page_size = get_native_page_size() as u32;
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_code(&[asm::ret()], &[]);
+
+    let blob = ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap();
+    let mut module_config = ModuleConfig::new();
+    module_config.set_page_size(page_size);
+    module_config.set_dynamic_paging(true);
+    let module = Module::from_blob(&engine, &module_config, blob).unwrap();
+
+    let mut instance = module.instantiate().unwrap();
+    instance
+        .zero_memory_with_memory_protection(0xfffff000, page_size, MemoryProtection::ReadWrite)
+        .unwrap();
+    instance.write_u8(0xffffffff, 0xaa).unwrap();
+    assert!(instance.free_pages(0xfffff000, page_size * 2).is_err());
+    assert_eq!(instance.read_u8(0xffffffff).unwrap(), 0xaa);
+}
+
+fn dynamic_paging_free_pages_with_range_below_top_of_address_space(mut engine_config: Config, isa: InstructionSetKind) {
+    engine_config.set_allow_dynamic_paging(true);
+
+    let _ = env_logger::try_init();
+
+    let engine = Engine::new(&engine_config).unwrap();
+    let page_size = get_native_page_size() as u32;
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_code(&[asm::ret()], &[]);
+
+    let blob = ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap();
+    let mut module_config = ModuleConfig::new();
+    module_config.set_page_size(page_size);
+    module_config.set_dynamic_paging(true);
+    let module = Module::from_blob(&engine, &module_config, blob).unwrap();
+
+    let mut instance = module.instantiate().unwrap();
+    instance
+        .zero_memory_with_memory_protection(0x10000, page_size, MemoryProtection::ReadWrite)
+        .unwrap();
+    instance
+        .zero_memory_with_memory_protection(0xfffff000, page_size, MemoryProtection::ReadWrite)
+        .unwrap();
+    instance.write_u8(0xffffffff, 0xaa).unwrap();
+    instance.free_pages(0, 0xffff0000).unwrap();
+    assert!(!instance.is_memory_accessible(0x10000, page_size, MemoryProtection::Read));
+    assert_eq!(instance.read_u8(0xffffffff).unwrap(), 0xaa);
+}
+
+fn dynamic_paging_access_at_end_of_address_space(mut engine_config: Config, isa: InstructionSetKind) {
+    engine_config.set_allow_dynamic_paging(true);
+
+    let _ = env_logger::try_init();
+
+    let engine = Engine::new(&engine_config).unwrap();
+    let page_size = get_native_page_size() as u32;
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_code(
+        &[
+            asm::store_imm_u8(cast(0xffffffff_u32).bitwise_as_i32(), 0x55),
+            asm::load_u32(Reg::A0, cast(0xfffffffc_u32).bitwise_as_i32()),
+            asm::ret(),
+        ],
+        &[],
+    );
+
+    let blob = ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap();
+    let mut module_config = ModuleConfig::new();
+    module_config.set_page_size(page_size);
+    module_config.set_dynamic_paging(true);
+    let module = Module::from_blob(&engine, &module_config, blob).unwrap();
+    let offsets: Vec<_> = module.blob().instructions().map(|inst| inst.offset).collect();
+
+    let mut instance = module.instantiate().unwrap();
+    instance
+        .zero_memory_with_memory_protection(0xfffff000, page_size, MemoryProtection::ReadWrite)
+        .unwrap();
+    instance.set_reg(Reg::RA, crate::RETURN_TO_HOST);
+    instance.set_next_program_counter(offsets[0]);
+    match_interrupt!(instance.run().unwrap(), InterruptKind::Finished);
+    assert_eq!(instance.reg(Reg::A0), 0x55000000);
+    assert_eq!(instance.read_u8(0xffffffff).unwrap(), 0x55);
 }
 
 fn dynamic_paging_read_with_upper_bits_set(mut engine_config: Config, isa: InstructionSetKind) {
@@ -6736,6 +6913,52 @@ fn memset_with_dynamic_paging(mut config: Config, isa: InstructionSetKind) {
     );
 }
 
+fn memset_at_end_of_address_space(mut config: Config, isa: InstructionSetKind) {
+    if !isa.supports_opcode(Opcode::memset) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+
+    config.set_allow_dynamic_paging(true);
+
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_code(&[asm::memset(), asm::ret()], &[]);
+
+    let blob = ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap();
+    let engine = Engine::new(&config).unwrap();
+    let page_size = get_native_page_size() as u32;
+    let mut module_config = ModuleConfig::new();
+    module_config.set_page_size(page_size);
+    module_config.set_dynamic_paging(true);
+    module_config.set_gas_metering(Some(GasMeteringKind::Sync));
+
+    let module = Module::from_blob(&engine, &module_config, blob).unwrap();
+    let offsets: Vec<_> = module.blob().instructions().map(|inst| inst.offset).collect();
+
+    let mut instance = module.instantiate().unwrap();
+    instance
+        .zero_memory_with_memory_protection(0xfffff000, page_size, MemoryProtection::ReadWrite)
+        .unwrap();
+    instance.set_gas(100);
+    instance.prepare_call_typed(offsets[0], (0xfffffffc_u32, 0x7a, 4));
+    match_interrupt!(instance.run().unwrap(), InterruptKind::Finished);
+    assert_eq!(instance.reg(Reg::A0), 0x100000000);
+    assert_eq!(instance.reg(Reg::A2), 0);
+    assert_eq!(instance.read_memory(0xfffffffc, 4).unwrap(), vec![0x7a, 0x7a, 0x7a, 0x7a]);
+    assert_eq!(instance.gas(), 94);
+
+    instance.set_gas(100);
+    instance.prepare_call_typed(offsets[0], (0xfffffffe_u32, 0x7b, 4));
+    match_interrupt!(instance.run().unwrap(), InterruptKind::Trap);
+    assert_eq!(instance.reg(Reg::A0), 0x100000000);
+    assert_eq!(instance.reg(Reg::A2), 2);
+    assert_eq!(instance.program_counter(), Some(offsets[0]));
+    assert_eq!(instance.read_memory(0xfffffffc, 4).unwrap(), vec![0x7a, 0x7a, 0x7b, 0x7b]);
+    assert_eq!(instance.gas(), 96);
+}
+
 fn memset_truncates_a0_and_a2(config: Config, isa: InstructionSetKind) {
     if isa != InstructionSetKind::Latest64 {
         return;
@@ -7537,6 +7760,11 @@ run_tests! {
     dynamic_paging_reading_does_not_resolve_segfaults
     dynamic_paging_read_at_page_boundary
     dynamic_paging_read_at_top_of_address_space
+    dynamic_paging_write_at_top_of_address_space
+    dynamic_paging_host_memory_access_at_top_of_address_space
+    dynamic_paging_free_pages_past_top_of_address_space
+    dynamic_paging_free_pages_with_range_below_top_of_address_space
+    dynamic_paging_access_at_end_of_address_space
     dynamic_paging_read_at_bottom_of_address_space
     dynamic_paging_read_below_the_guard_threshold
     dynamic_paging_read_with_upper_bits_set
@@ -7617,6 +7845,7 @@ run_tests! {
 
     memset_basic
     memset_with_dynamic_paging
+    memset_at_end_of_address_space
 
     jam_validate_ok
     jam_validate_invalid_branch

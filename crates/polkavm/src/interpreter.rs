@@ -1105,7 +1105,7 @@ impl Memory for DynamicMemory {
         address: u32,
     ) -> Target {
         let length = const { cast(core::mem::size_of::<T>()).to_u32_or_panic() };
-        let Some(address_end) = address.checked_add(length) else {
+        let Some(address_last) = address.checked_add(length - 1) else {
             let page_address = Self::memory_state(instance).round_to_page_size_down(0xffffffff);
             if Self::memory_state(instance).pages.contains_key(&page_address) {
                 return instance.on_load_trap::<T, DEBUG>(address);
@@ -1115,7 +1115,7 @@ impl Memory for DynamicMemory {
         };
 
         let page_address_lo = Self::memory_state(instance).round_to_page_size_down(address);
-        let page_address_hi = Self::memory_state(instance).round_to_page_size_down(address_end - 1);
+        let page_address_hi = Self::memory_state(instance).round_to_page_size_down(address_last);
         if page_address_lo == page_address_hi {
             if let Some(page) = Self::memory_state_mut(instance).pages.get_mut(&page_address_lo) {
                 let offset = cast(address).to_usize() - cast(page_address_lo).to_usize();
@@ -1161,17 +1161,17 @@ impl Memory for DynamicMemory {
         value: i64,
     ) -> Target {
         let length = const { cast(core::mem::size_of::<T>()).to_u32_or_panic() };
-        let Some(address_end) = address.checked_add(length) else {
+        let Some(address_last) = address.checked_add(length - 1) else {
             let page_address = Self::memory_state(instance).round_to_page_size_down(0xffffffff);
-            if Self::memory_state(instance).pages.contains_key(&page_address) {
-                return instance.on_store_trap::<T, DEBUG>(address);
-            } else {
-                return instance.on_store_segfault::<T, DEBUG>(compiled_offset, address, page_address, false);
-            }
+            return match Self::memory_state(instance).pages.get(&page_address) {
+                Some(page) if page.is_read_only => instance.on_store_segfault::<T, DEBUG>(compiled_offset, address, page_address, true),
+                Some(_) => instance.on_store_trap::<T, DEBUG>(address),
+                None => instance.on_store_segfault::<T, DEBUG>(compiled_offset, address, page_address, false),
+            };
         };
 
         let page_address_lo = Self::memory_state(instance).round_to_page_size_down(address);
-        let page_address_hi = Self::memory_state(instance).round_to_page_size_down(address_end - 1);
+        let page_address_hi = Self::memory_state(instance).round_to_page_size_down(address_last);
         if page_address_lo == page_address_hi {
             if let Some(page) = Self::memory_state_mut(instance).pages.get_mut(&page_address_lo) {
                 if page.is_read_only {
@@ -3686,7 +3686,7 @@ define_interpreter! {
         let mut result = next_instruction;
 
         let value = visitor.get_i32::<DEBUG>(Reg::A1);
-        let mut dst = visitor.get_u32::<DEBUG>(Reg::A0);
+        let mut dst = u64::from(visitor.get_u32::<DEBUG>(Reg::A0));
         let mut count = u64::from(visitor.get_u32::<DEBUG>(Reg::A2));
         while count > 0 {
             if gas_metering_enabled && visitor.gas == 0 {
@@ -3694,7 +3694,12 @@ define_interpreter! {
                 break;
             }
 
-            result = visitor.store::<M, u8, DEBUG>(compiled_offset, program_counter, value, None, cast(dst).bitwise_as_i32());
+            let Ok(address) = u32::try_from(dst) else {
+                result = trap_impl::<DEBUG>(visitor, program_counter);
+                break;
+            };
+
+            result = visitor.store::<M, u8, DEBUG>(compiled_offset, program_counter, value, None, cast(address).bitwise_as_i32());
             if result != next_instruction {
                 break;
             }
@@ -3707,7 +3712,7 @@ define_interpreter! {
             count -= 1;
         }
 
-        visitor.set_u64::<DEBUG>(Reg::A0, u64::from(dst));
+        visitor.set_u64::<DEBUG>(Reg::A0, dst);
         visitor.set_u64::<DEBUG>(Reg::A2, count);
 
         result
