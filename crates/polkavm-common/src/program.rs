@@ -6041,6 +6041,8 @@ fn parse_bitmask_slow(bitmask: &[u8], code_length: usize, offset: u32) -> (u32, 
             if (offset - origin) < BITMASK_MAX as usize {
                 continue;
             }
+
+            is_next_instruction_invalid = !get_bit_for_offset(bitmask, code_length, (origin + BITMASK_MAX as usize) as u32);
         } else {
             offset += mask.trailing_zeros() as usize;
             is_next_instruction_invalid = offset >= code_length || (offset - origin) > BITMASK_MAX as usize;
