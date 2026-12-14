@@ -6038,7 +6038,7 @@ fn parse_bitmask_slow(bitmask: &[u8], code_length: usize, offset: u32) -> (u32, 
         let mask = byte >> shift;
         if mask == 0 {
             offset += 8 - shift;
-            if (offset - origin) < BITMASK_MAX as usize {
+            if (offset - origin) <= BITMASK_MAX as usize {
                 continue;
             }
         } else {
@@ -6069,28 +6069,30 @@ pub(crate) fn parse_bitmask_fast(bitmask: &[u8], mut offset: u32) -> Option<u32>
 #[test]
 fn test_parse_bitmask() {
     #[track_caller]
-    fn parse_both(bitmask: &[u8], offset: u32) -> u32 {
+    fn parse_both(bitmask: &[u8], offset: u32) -> (u32, bool) {
         let result_fast = parse_bitmask_fast(bitmask, offset).unwrap();
-        let result_slow = parse_bitmask_slow(bitmask, bitmask.len() * 8, offset).0;
-        assert_eq!(result_fast, result_slow);
+        let result_slow = parse_bitmask_slow(bitmask, bitmask.len() * 8, offset);
+        assert_eq!(result_fast, result_slow.0);
 
-        result_fast
+        result_slow
     }
 
-    assert_eq!(parse_both(&[0b00000011, 0, 0, 0], 0), 0);
-    assert_eq!(parse_both(&[0b00000101, 0, 0, 0], 0), 1);
-    assert_eq!(parse_both(&[0b10000001, 0, 0, 0], 0), 6);
-    assert_eq!(parse_both(&[0b00000001, 1, 0, 0], 0), 7);
-    assert_eq!(parse_both(&[0b00000001, 1 << 7, 0, 0], 0), 14);
-    assert_eq!(parse_both(&[0b00000001, 0, 1, 0], 0), 15);
-    assert_eq!(parse_both(&[0b00000001, 0, 1 << 7, 0], 0), 22);
-    assert_eq!(parse_both(&[0b00000001, 0, 0, 1], 0), 23);
+    assert_eq!(parse_both(&[0b00000011, 0, 0, 0], 0), (0, false));
+    assert_eq!(parse_both(&[0b00000101, 0, 0, 0], 0), (1, false));
+    assert_eq!(parse_both(&[0b10000001, 0, 0, 0], 0), (6, false));
+    assert_eq!(parse_both(&[0b00000001, 1, 0, 0], 0), (7, false));
+    assert_eq!(parse_both(&[0b00000001, 1 << 7, 0, 0], 0), (14, false));
+    assert_eq!(parse_both(&[0b00000001, 0, 1, 0], 0), (15, false));
+    assert_eq!(parse_both(&[0b00000001, 0, 1 << 7, 0], 0), (22, false));
+    assert_eq!(parse_both(&[0b00000001, 0, 0, 1], 0), (23, false));
 
-    assert_eq!(parse_both(&[0b11000000, 0, 0, 0, 0], 6), 0);
-    assert_eq!(parse_both(&[0b01000000, 1, 0, 0, 0], 6), 1);
+    assert_eq!(parse_both(&[0b11000000, 0, 0, 0, 0], 6), (0, false));
+    assert_eq!(parse_both(&[0b01000000, 1, 0, 0, 0], 6), (1, false));
 
-    assert_eq!(parse_both(&[0b10000000, 1, 0, 0, 0], 7), 0);
-    assert_eq!(parse_both(&[0b10000000, 1 << 1, 0, 0, 0], 7), 1);
+    assert_eq!(parse_both(&[0b10000000, 1, 0, 0, 0], 7), (0, false));
+    assert_eq!(parse_both(&[0b10000000, 1 << 1, 0, 0, 0], 7), (1, false));
+    assert_eq!(parse_both(&[0b10000000, 0, 0, 0, 1], 7), (24, false));
+    assert_eq!(parse_both(&[0b10000000, 0, 0, 0, 0b10], 7), (24, true));
 }
 
 #[derive(Clone)]
