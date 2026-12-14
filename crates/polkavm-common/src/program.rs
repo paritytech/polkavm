@@ -6072,9 +6072,11 @@ pub(crate) fn parse_bitmask_fast(bitmask: &[u8], mut offset: u32) -> Option<u32>
 fn test_parse_bitmask() {
     #[track_caller]
     fn parse_both(bitmask: &[u8], offset: u32) -> u32 {
+        let code_length = bitmask.len() * 8;
         let result_fast = parse_bitmask_fast(bitmask, offset).unwrap();
-        let result_slow = parse_bitmask_slow(bitmask, bitmask.len() * 8, offset).0;
-        assert_eq!(result_fast, result_slow);
+        let is_next_invalid = result_fast == BITMASK_MAX && !get_bit_for_offset(bitmask, code_length, offset + result_fast + 1);
+        let result_slow = parse_bitmask_slow(bitmask, code_length, offset);
+        assert_eq!((result_fast, is_next_invalid), result_slow);
 
         result_fast
     }
@@ -6093,6 +6095,7 @@ fn test_parse_bitmask() {
 
     assert_eq!(parse_both(&[0b10000000, 1, 0, 0, 0], 7), 0);
     assert_eq!(parse_both(&[0b10000000, 1 << 1, 0, 0, 0], 7), 1);
+    assert_eq!(parse_both(&[0b10000000, 0, 0, 0, 1], 7), 24);
 }
 
 #[derive(Clone)]
