@@ -1474,6 +1474,7 @@ pub struct Sandbox {
     child: ChildProcess,
 
     module: Option<Module>,
+    shm_memory_map: Option<ShmAllocation>,
     gas_metering: Option<GasMeteringKind>,
 
     state: SandboxState,
@@ -2121,8 +2122,8 @@ impl super::Sandbox for Sandbox {
         self.charge_gas_on_entry = true;
         self.gas_metering = module.gas_metering();
         self.module = Some(module.clone());
+        self.shm_memory_map = Some(memory_map);
         self.wake_oneshot_and_expect_idle()?;
-        core::mem::drop(memory_map);
 
         if module.is_dynamic_paging() {
             linux_raw::sys_uffdio_register(
@@ -2169,6 +2170,7 @@ impl super::Sandbox for Sandbox {
         sandbox.module = None;
         sandbox.vmctx().jump_into.store(ZYGOTE_TABLES.1.ext_recycle, Ordering::Relaxed);
         sandbox.wake_worker()?;
+        sandbox.shm_memory_map = None;
 
         let per_core = &mut global.mutable.lock().per_core;
         let worker_cache = &mut per_core[sandbox.worker_core].worker_cache;
@@ -3302,6 +3304,7 @@ impl Sandbox {
             child,
 
             module: None,
+            shm_memory_map: None,
             gas_metering: None,
 
             state: SandboxState::Idle,
