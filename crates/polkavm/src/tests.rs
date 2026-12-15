@@ -4876,6 +4876,34 @@ fn aux_data_after_memory_reset(config: Config, isa: InstructionSetKind) {
     assert_eq!(aux_data_pages(&mut instance), aux_data_pages(&mut new_instance));
 }
 
+fn reset_memory_after_other_modules_are_created(config: Config, isa: InstructionSetKind) {
+    let _ = env_logger::try_init();
+    let engine = Engine::new(&config).unwrap();
+    let page_size = get_native_page_size() as u32;
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_code(&[asm::trap()], &[]);
+    builder.set_rw_data_size(4);
+    builder.set_rw_data([5, 6, 7, 8].into());
+
+    let blob = ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap();
+    let mut module_config = ModuleConfig::new();
+    module_config.set_page_size(page_size);
+    let module = Module::from_blob(&engine, &module_config, blob.clone()).unwrap();
+    let address = module.memory_map().rw_data_address();
+
+    let mut instance = module.instantiate().unwrap();
+    instance.write_memory(address, &[0xff; 4]).unwrap();
+
+    let other_modules: Vec<_> = (0..16)
+        .map(|_| Module::from_blob(&engine, &module_config, blob.clone()).unwrap())
+        .collect();
+
+    instance.reset_memory().unwrap();
+    assert_eq!(instance.read_memory(address, 4).unwrap(), [5, 6, 7, 8]);
+    drop(other_modules);
+}
+
 fn aux_data_content_after_shrink(config: Config, isa: InstructionSetKind) {
     let _ = env_logger::try_init();
     let engine = Engine::new(&config).unwrap();
@@ -7796,6 +7824,7 @@ run_tests! {
     aux_data_accessible_area
     aux_data_content_on_new_instance
     aux_data_after_memory_reset
+    reset_memory_after_other_modules_are_created
     aux_data_content_after_shrink
     access_memory_from_host
     access_memory_from_within
