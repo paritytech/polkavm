@@ -1509,6 +1509,11 @@ fn parse_extern_metadata_impl(
     target: SectionTarget,
 ) -> Result<ExternMetadata, String> {
     let section = elf.section_by_index(target.section_index);
+
+    if section.name() == ".polkavm_metadata_varlen" {
+        return parse_extern_metadata_varlen_impl(section, target);
+    }
+
     let mut b = polkavm_common::elf::Reader::from(section.data());
 
     // Skip `sh_offset` bytes:
@@ -1576,6 +1581,58 @@ fn parse_extern_metadata_impl(
     Ok(ExternMetadata {
         index,
         symbol: symbol.to_owned(),
+        input_regs,
+        output_regs,
+    })
+}
+
+fn parse_extern_metadata_varlen_impl(section: &Section, target: SectionTarget) -> Result<ExternMetadata, String> {
+    let mut b = polkavm_common::elf::Reader::from(section.data());
+
+    // Skip `sh_offset` bytes:
+    let _ = b.read(target.offset as usize)?;
+
+    let version = b.read_byte()?;
+    if version != 1 {
+        return Err(format!(
+            "unsupported extern dyn metadata version: '{version}' (expected '1' or '2')"
+        ));
+    }
+
+    let flags = b.read_u32()?;
+    let symbol_length = b.read_u32()?;
+    let mut symbol = Vec::new();
+    for _ in 0..symbol_length {
+        symbol.push(b.read_byte()?);
+    }
+    let input_regs = b.read_byte()?;
+    if input_regs as usize > Reg::INPUT_REGS.len() {
+        return Err(format!("too many input registers: {input_regs}"));
+    }
+
+    let output_regs = b.read_byte()?;
+    if output_regs as usize > Reg::OUTPUT_REGS.len() {
+        return Err(format!("too many output registers: {output_regs}"));
+    }
+
+    let mut index: Option<u32> = None;
+    let has_index = b.read_byte()?;
+    if has_index > 0 {
+        index = Some(b.read_u32()?);
+    }
+    log::error!("ind {:?}", index);
+
+    if flags != 0 {
+        return Err(format!("found unsupported flags: 0x{flags:x}"));
+    }
+    let extras_length = b.read_u32()?;
+    for _ in 0..extras_length {
+        _ = b.read_byte()?;
+    }
+
+    Ok(ExternMetadata {
+        index,
+        symbol,
         input_regs,
         output_regs,
     })
@@ -9771,6 +9828,7 @@ fn program_from_elf_internal(config: Config, isa: TargetInstructionSet, mut elf:
     let mut sections_bss = Vec::new();
     let mut sections_code = Vec::new();
     let mut sections_metadata = Vec::new();
+    let mut sections_metadata_varlen = Vec::new();
     let mut sections_exports = Vec::new();
     let mut sections_min_stack_size = Vec::new();
     let mut sections_other = Vec::new();
@@ -9842,6 +9900,8 @@ fn program_from_elf_internal(config: Config, isa: TargetInstructionSet, mut elf:
             sections_code.push(section.index());
         } else if name == ".polkavm_metadata" {
             sections_metadata.push(section.index());
+        } else if name == ".polkavm_metadata_varlen" {
+            sections_metadata_varlen.push(section.index());
         } else if name == ".polkavm_exports" {
             sections_exports.push(section.index());
         } else if name == ".polkavm_min_stack_size" {
@@ -9908,6 +9968,7 @@ fn program_from_elf_internal(config: Config, isa: TargetInstructionSet, mut elf:
         .chain(sections_bss.iter()) // Shouldn't need relocations, but just in case.
         .chain(sections_other.iter())
         .chain(sections_metadata.iter())
+        .chain(sections_metadata_varlen.iter())
         .chain(sections_exports.iter())
         .copied();
 
@@ -9975,8 +10036,12 @@ fn program_from_elf_internal(config: Config, isa: TargetInstructionSet, mut elf:
         .all(|(source, _)| source.offset_range.start < source.offset_range.end));
 
     {
-        let strip_relocations_for_sections: HashSet<_> =
-            sections_metadata.iter().copied().chain(sections_exports.iter().copied()).collect();
+        let strip_relocations_for_sections: HashSet<_> = sections_metadata
+            .iter()
+            .copied()
+            .chain(sections_exports.iter().copied())
+            .chain(sections_metadata_varlen.iter().copied())
+            .collect();
 
         relocations.retain(|relocation_target, _| !strip_relocations_for_sections.contains(&relocation_target.section_index));
     }
