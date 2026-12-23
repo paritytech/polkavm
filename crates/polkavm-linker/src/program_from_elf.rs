@@ -1595,7 +1595,7 @@ fn parse_extern_metadata_varlen_impl(section: &Section, target: SectionTarget) -
     let version = b.read_byte()?;
     if version != 1 {
         return Err(format!(
-            "unsupported extern dyn metadata version: '{version}' (expected '1' or '2')"
+            "unsupported extern varlength metadata version: '{version}' (expected '1')"
         ));
     }
 
