@@ -1620,7 +1620,6 @@ fn parse_extern_metadata_varlen_impl(section: &Section, target: SectionTarget) -
     if has_index > 0 {
         index = Some(b.read_u32()?);
     }
-    log::error!("ind {:?}", index);
 
     if flags != 0 {
         return Err(format!("found unsupported flags: 0x{flags:x}"));
